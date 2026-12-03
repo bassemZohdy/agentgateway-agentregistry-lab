@@ -6,11 +6,12 @@ A reproducible local lab: a [Kind](https://kind.sigs.k8s.io/) cluster running
 scenario that proves they work together. An optional profile adds a small in-cluster LLM
 (Ollama) and [kagent](https://kagent.dev/) so an agent can call an MCP tool through the gateway.
 
-No API keys, accounts or secrets are needed.
+No accounts or provider API keys are needed. The one credential, an API key for the secured MCP route, is
+generated on your machine when the lab starts and stored only in the cluster (see [Secrets](#secrets)).
 
 ## Features
 
-Plan ~58% · 2026-12-03
+Plan ~57% · 2026-12-03
 
 - Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
 - Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
@@ -21,7 +22,8 @@ Plan ~58% · 2026-12-03
 - Idempotent re-runs of `up.sh` and `e2e.sh` (S · built · 2026-12-03)
 - Optional UI port-forwards (S · built · 2026-12-03)
 - Teardown, `scripts/down.sh` (S · built · 2026-12-03)
-- Gateway auth and rate limiting on `/mcp` and `/v1` (M · planned · 2026-12-03)
+- Gateway API key auth and rate limiting on MCP, `/mcp-secure` (M · built · 2026-12-03)
+- Gateway policies for LLM traffic on `/v1`: auth, token limits, prompt guards (M · planned · 2026-12-03)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -34,9 +36,10 @@ Plan ~58% · 2026-12-03
  e2e-client pod (demo)                 agentgateway-system                    agentregistry
  curl inside the cluster               +--------------------------+           +-----------------+
  ----------------------- HTTP ------>  | agentgateway-proxy       |           | agentregistry   |
-   /mcp  (MCP, streamable HTTP)        |  HTTPRoute demo/mcp      |           |  :12121 REST    |
-   /v1   (OpenAI-style chat, E2E)      |  HTTPRoute llm/ollama-v1 |           |  :31313 MCP     |
-   /api  (Ollama native, kagent)       |  HTTPRoute llm/ollama-native        +-----------------+
+   /mcp         (MCP, open)            |  HTTPRoute demo/mcp      |           |  :12121 REST    |
+   /mcp-secure  (MCP, API key, limit)  |  HTTPRoute demo/mcp-secure           |  :31313 MCP     |
+   /v1          (OpenAI-style chat)    |  HTTPRoute llm/ollama-v1 |           +-----------------+
+   /api         (Ollama native)        |  HTTPRoute llm/ollama-native
                                        +-----|--------|---------+
                                              |        |
                  demo ns                     |        |        llm ns [kagent profile]
@@ -61,7 +64,7 @@ the E2E checks that the two match.
 | kind | v0.33.0 (default node image is pinned in `scripts/lib.sh`) |
 | kubectl | v1.36.1 |
 | Helm | v4.2.3 (OCI charts; no `--wait` is used, readiness is checked with `rollout status`) |
-| bash, jq, curl | Git Bash on Windows, or any Linux/macOS shell |
+| bash, jq, curl, openssl | Git Bash on Windows, or any Linux/macOS shell (`openssl` generates the `/mcp-secure` key) |
 
 Scripts set `MSYS_NO_PATHCONV=1` so Git Bash does not rewrite `/paths` arguments. On Windows,
 `kind.exe` and `helm.exe` receive Windows paths through `cygpath`.
@@ -78,7 +81,33 @@ scripts/down.sh                              # delete the cluster
 
 `up.sh` is idempotent: re-running it reuses the cluster and re-applies every pinned version. `e2e.sh`
 can be re-run as many times as you like; it does not change state other than re-applying the
-registry entry (which reports `unchanged` on repeats).
+registry entry (which reports `unchanged` on repeats), the demo manifests and policies, and the
+`/mcp-secure` Secret, which is created only when it is missing. Both scripts apply the demo routes, so
+`e2e.sh` also works on a cluster brought up by an earlier version of `up.sh`.
+
+## Try the secured MCP route by hand
+
+`/mcp-secure` needs `Authorization: Bearer <key>`. The key is in the Kubernetes Secret
+`mcp-secure-apikey` in namespace `demo`. Read it into a shell variable without printing it:
+
+```sh
+export MCP_KEY="$(kubectl --context kind-agw-registry -n demo get secret mcp-secure-apikey -o jsonpath='{.data.api-key}' | base64 -d)"
+```
+
+Forward the gateway to localhost in one terminal, then send an MCP `initialize` in another:
+
+```sh
+kubectl --context kind-agw-registry -n agentgateway-system port-forward deployment/agentgateway-proxy 8080:80
+
+curl -i -X POST http://localhost:8080/mcp-secure \
+  -H "Authorization: Bearer ${MCP_KEY}" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-06-18' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0.1.0"}}}'
+```
+
+Without the header the response is `401`. To rotate the key, delete the Secret and run `scripts/up.sh`: it creates
+a new key, and clients must read it again.
 
 ## Profiles
 
@@ -96,7 +125,7 @@ the profile explicitly: `scripts/e2e.sh core` on a kagent cluster runs only the 
 
 ## What the E2E proves
 
-Core (`scripts/e2e.sh`, 21 checks):
+Core (`scripts/e2e.sh`, 41 checks):
 
 1. Preflight: rollouts of agentgateway, the proxy, agentregistry and the demo MCP server; the
    `HTTPRoute demo/mcp` has `Accepted=True` and `ResolvedRefs=True`.
@@ -107,6 +136,16 @@ Core (`scripts/e2e.sh`, 21 checks):
    `tools/list` (has `fetch`), and `tools/call fetch` on the registry's own `/v0/health`. The result
    must contain `"status":"ok"`.
 6. Negative checks: unknown registry entry and unknown gateway path both return 404.
+7. Secured route `/mcp-secure`: `HTTPRoute demo/mcp-secure` is `Accepted`/`ResolvedRefs`, and both
+   `AgentgatewayPolicy` objects (`mcp-secure-apikey`, `mcp-secure-ratelimit`) are `Accepted` and `Attached`.
+   A `POST` with no key and a `POST` with a wrong key both get `401`. The key read back from the Secret
+   runs the same MCP session as step 5 (initialize, `notifications/initialized`, `tools/list` with `fetch`,
+   `tools/call fetch`).
+8. Rate limit: one in-cluster burst of 30 authenticated requests. At least one is accepted (`200`) and at
+   least one is rate limited. agentgateway reports a limited MCP request as a JSON-RPC error
+   (`rate limit exceeded`) with HTTP `200`, not as HTTP `429`. The check accepts either form. Then it waits
+   until an authenticated request is accepted again, so later checks do not start in the limited state.
+9. The open route is unaffected: `POST /mcp` without a key still returns `200` after the policies apply.
 
 Kagent profile (`profiles/kagent/e2e.sh`, 15 more checks):
 
@@ -180,7 +219,8 @@ cluster does not exist. It never touches other clusters or contexts.
 kind/cluster.yaml                       Kind cluster (single control-plane node)
 helm/agentregistry-values.yaml          agentregistry chart overrides (defaults otherwise)
 manifests/gateway.yaml                  Gateway agentgateway-proxy (ClusterIP via AgentgatewayParameters)
-manifests/demo/                         demo namespace: MCP server, backend + route, registry entry, e2e client
+manifests/demo/                         demo namespace: MCP server, backend + open route, registry entry, e2e client
+manifests/demo/mcp-secure.yaml          secured route /mcp-secure and its two AgentgatewayPolicy objects
 profiles/kagent/manifests/              Ollama, LLM routes, kagent ModelConfig/RemoteMCPServer/Agent
 profiles/kagent/helm/kagent-values.yaml kagent chart overrides (demo agents and Grafana MCP disabled)
 profiles/kagent/e2e.sh                  kagent-profile checks, sourced by scripts/e2e.sh
@@ -195,12 +235,18 @@ scripts/down.sh                         delete the cluster
 - The kagent **runtime that uses a hosted LLM** (OpenAI, Anthropic): this lab uses only the in-cluster Ollama.
 - **agentregistry deploy-to-runtime** (deploying a published agent or MCP server from the registry):
   the registry entry is only registered and discovered, not deployed.
-- Authentication and rate limiting on `/mcp` or `/v1` (see `TODO.md`).
+- Authentication on the open `/mcp` route (kept open on purpose, for the registry and kagent), and any auth or
+  rate limiting on the LLM routes `/v1` and `/api`. JWT/OIDC, per-tool authorization and global rate limiting
+  are not built either (see `TODO.md`).
 - CI.
 
 ## Secrets
 
-No secrets are needed, so there is no `.env.example`. `.env` files are git-ignored in case you add one.
+The only credential is the API key for `/mcp-secure`. `scripts/lib.sh` (`ensure_mcp_secure_key`) creates the
+Kubernetes Secret `mcp-secure-apikey` in namespace `demo` on the first run, with a random 48-hex-character key
+from `openssl rand`. Later runs keep the existing key, and the key is never printed or written to the repo.
+The gateway checks the key against that Secret, and `e2e.sh` reads it back from there. No `.env.example` is needed.
+`.env` files are git-ignored in case you add one.
 
 ## Documentation used
 
@@ -214,6 +260,11 @@ Each step follows these official pages (fetched as markdown while building the l
   - Ollama provider (adapted to in-cluster Ollama): https://agentgateway.dev/docs/kubernetes/latest/integrations/llm/providers/ollama.md
   - kagent integration: https://agentgateway.dev/docs/kubernetes/latest/integrations/agent-runtimes/kagent.md
   - AgentgatewayBackend fields (verified with `kubectl explain`): https://agentgateway.dev/docs/kubernetes/latest/reference/api-kubespec/backends.md
+  - API key authentication (`apiKeyAuthentication`, `secretRef`, `Strict` mode, `Authorization: Bearer`):
+    https://agentgateway.dev/docs/kubernetes/latest/documentation/security/extauth/apikey.md
+    (the older path `security/apikey/` now redirects here)
+  - Rate limiting for MCP (local `rateLimit`, HTTPRoute target, 429 behavior for MCP requests):
+    https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/rate-limit.md
 - agentregistry:
   - Kubernetes install (bundled PostgreSQL, port-forward): https://aregistry.ai/docs/setup/kubernetes.md
   - Remote MCP servers (`MCPServer` with `remote.type`/`url`): https://aregistry.ai/docs/mcp/remote.md

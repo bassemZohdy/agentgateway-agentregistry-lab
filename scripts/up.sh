@@ -64,6 +64,12 @@ install_agentregistry() {
   rollout_ok "${AR_NS}" "${AR_PG_DEPLOY}"
 }
 
+# install_demo: apply the demo MCP server, the /mcp and /mcp-secure routes, and the auth and rate-limit policies.
+install_demo() {
+  log "Applying demo MCP server, routes and MCP policies (the API key Secret is created only once)"
+  apply_demo
+}
+
 # install_llm: deploy Ollama with the model, then route /v1 and /api through agentgateway-proxy.
 install_llm() {
   log "Deploying Ollama with model ${LLM_MODEL} (first start pulls the model; this can take minutes)"
@@ -106,6 +112,7 @@ main() {
   install_agentgateway
   apply_gateway
   install_agentregistry
+  install_demo
   if [[ "${PROFILE}" == "kagent" ]]; then
     install_llm
     install_kagent

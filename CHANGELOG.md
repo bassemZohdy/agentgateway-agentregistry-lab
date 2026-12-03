@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- Secured MCP route `/mcp-secure` (`manifests/demo/mcp-secure.yaml`): the same demo MCP server as `/mcp`, behind
+  two `AgentgatewayPolicy` objects in the core profile.
+  - `mcp-secure-apikey`: API key authentication in `Strict` mode (`Authorization: Bearer`, 401 without a valid key).
+  - `mcp-secure-ratelimit`: local rate limit of 5 requests per second with a burst of 5.
+- The API key is generated at run time (`openssl rand -hex 24`) and stored in the Secret `mcp-secure-apikey`
+  (namespace `demo`). `scripts/lib.sh` creates it only when it is missing, so re-runs keep the same key. Nothing
+  secret is committed.
+- `apply_demo` in `scripts/lib.sh` applies the demo workload, both routes and the policies. `scripts/up.sh` and
+  `scripts/e2e.sh` both call it, so `e2e.sh` works on a cluster brought up by 0.2.0.
+- Core E2E checks 7 to 9: policy and route acceptance, 401 for a missing or wrong key, a full MCP session with a
+  valid key, a rate-limit burst (accepted and limited requests, then a refill wait), and the open `/mcp` route
+  without a key. Core E2E now runs 41 checks (was 21).
+
+### Changed
+- `mcp_post` takes the URL and extra headers as arguments, and the MCP session checks are shared by the open and
+  the secured route.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

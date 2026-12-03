@@ -13,6 +13,8 @@ MCP_PROTOCOL_VERSION="2025-06-18"
 CHECKS=0
 MCP_URL=""
 MCP_SESSION=""
+SECURE_URL=""
+SECURE_KEY=""   # read from the Secret at run time; never printed
 RESP_STATUS=""
 RESP_HEADERS=""
 RESP_BODY=""
@@ -86,35 +88,48 @@ http_post_yaml() {
   split_response "$(in_cluster -X POST -H 'Content-Type: application/yaml' --data-binary @- "$1" < "$2")"
 }
 
-# mcp_post <json>: POST one JSON-RPC message to the MCP endpoint with the current session, into RESP_*.
+# mcp_post <url> <json> [curl header args...]: POST one JSON-RPC message with the current session, into RESP_*.
+# Extra headers (for example the Authorization header of the secured route) are passed as curl arguments.
 mcp_post() {
-  local extra=()
-  if [[ -n "${MCP_SESSION}" ]]; then extra=(-H "Mcp-Session-Id: ${MCP_SESSION}"); fi
-  split_response "$(printf '%s' "$1" | in_cluster -X POST \
+  local url="$1" json="$2"
+  shift 2
+  local extra=("$@")
+  if [[ -n "${MCP_SESSION}" ]]; then extra+=(-H "Mcp-Session-Id: ${MCP_SESSION}"); fi
+  split_response "$(printf '%s' "${json}" | in_cluster -X POST \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H "MCP-Protocol-Version: ${MCP_PROTOCOL_VERSION}" \
-    ${extra[@]+"${extra[@]}"} --data-binary @- "${MCP_URL}")"
+    ${extra[@]+"${extra[@]}"} --data-binary @- "${url}")"
 }
 
-# route_condition_true <type>: succeed when the HTTPRoute parent has the condition with status True.
+# mcp_initialize_body: the JSON-RPC initialize request used by every MCP check.
+mcp_initialize_body() {
+  printf '%s' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"'"${MCP_PROTOCOL_VERSION}"'","capabilities":{},"clientInfo":{"name":"agw-registry-e2e","version":"0.1.0"}}}'
+}
+
+# route_condition_true <route> <type>: succeed when the HTTPRoute parent has the condition with status True.
 route_condition_true() {
-  kc -n "${DEMO_NS}" get httproute mcp -o json \
-    | jq -e --arg t "$1" '[.status.parents[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
+  kc -n "${DEMO_NS}" get httproute "$1" -o json \
+    | jq -e --arg t "$2" '[.status.parents[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
-# step_preflight: rollouts, demo workload, and route acceptance.
+# policy_condition_true <policy> <type>: succeed when the AgentgatewayPolicy has the condition on any ancestor with status True.
+policy_condition_true() {
+  kc -n "${DEMO_NS}" get agentgatewaypolicy "$1" -o json \
+    | jq -e --arg t "$2" '[.status.ancestors[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
+}
+
+# step_preflight: rollouts, demo workload (open and secured routes, policies), and route acceptance.
 step_preflight() {
   log "Step 1: preflight"
   rollout_ok "${AGW_NS}" "${AGW_CONTROLLER_DEPLOY}"
   rollout_ok "${AGW_NS}" "${AGW_PROXY_DEPLOY}"
   rollout_ok "${AR_NS}" "${AR_DEPLOY}"
-  apply_manifest manifests/demo/mcp-server.yaml
-  apply_manifest manifests/demo/mcp-backend.yaml
+  apply_demo
   rollout_ok "${DEMO_NS}" "${DEMO_MCP_DEPLOY}"
   ensure_client
-  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp Accepted=True" route_condition_true Accepted
-  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp ResolvedRefs=True" route_condition_true ResolvedRefs
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp Accepted=True" route_condition_true mcp Accepted
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp ResolvedRefs=True" route_condition_true mcp ResolvedRefs
   pass "HTTPRoute demo/mcp: Accepted=True and ResolvedRefs=True"
 }
 
@@ -150,35 +165,44 @@ step_discover() {
   expect_nonempty "registry remote.url discovered (${MCP_URL})" "${MCP_URL}"
 }
 
-# step_invoke: MCP handshake, tool discovery and a tool call, all through the gateway URL.
-step_invoke() {
-  log "Step 5: invoke the MCP server through the gateway"
-  local init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"'"${MCP_PROTOCOL_VERSION}"'","capabilities":{},"clientInfo":{"name":"agw-registry-e2e","version":"0.1.0"}}}'
-  mcp_post "${init}"
-  expect_eq "initialize status" 200 "${RESP_STATUS}"
+# mcp_session_checks <label> <url> [curl header args...]: handshake, tool discovery and a tool call through <url>.
+# <label> prefixes every check message (empty for the open route). Auth headers are passed through to mcp_post.
+mcp_session_checks() {
+  local label="$1" url="$2"
+  shift 2
+  MCP_SESSION=""
+  mcp_post "${url}" "$(mcp_initialize_body)" "$@"
+  expect_eq "${label}initialize status" 200 "${RESP_STATUS}"
   MCP_SESSION="$(awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' <<<"${RESP_HEADERS}")"
-  expect_nonempty "mcp-session-id header returned by initialize" "${MCP_SESSION}"
-  expect_eq "initialize result protocolVersion" "${MCP_PROTOCOL_VERSION}" "$(json_of "${RESP_BODY}" | jq -r '.result.protocolVersion')"
+  expect_nonempty "${label}mcp-session-id header returned by initialize" "${MCP_SESSION}"
+  expect_eq "${label}initialize result protocolVersion" "${MCP_PROTOCOL_VERSION}" "$(json_of "${RESP_BODY}" | jq -r '.result.protocolVersion')"
 
-  mcp_post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-  expect_eq "notifications/initialized status (accepted)" "202" "${RESP_STATUS}"
+  mcp_post "${url}" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$@"
+  expect_eq "${label}notifications/initialized status (accepted)" "202" "${RESP_STATUS}"
 
-  mcp_post '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-  expect_eq "tools/list status" 200 "${RESP_STATUS}"
-  expect_eq "tool 'fetch' is listed" "fetch" "$(json_of "${RESP_BODY}" | jq -r '[.result.tools[]?.name | select(. == "fetch")] | first // empty')"
+  mcp_post "${url}" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' "$@"
+  expect_eq "${label}tools/list status" 200 "${RESP_STATUS}"
+  expect_eq "${label}tool 'fetch' is listed" "fetch" "$(json_of "${RESP_BODY}" | jq -r '[.result.tools[]?.name | select(. == "fetch")] | first // empty')"
 
   local call='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fetch","arguments":{"url":"'"${REG_BASE}"'/v0/health"}}}'
-  mcp_post "${call}"
-  expect_eq "tools/call status" 200 "${RESP_STATUS}"
+  mcp_post "${url}" "${call}" "$@"
+  expect_eq "${label}tools/call status" 200 "${RESP_STATUS}"
   local text
   text="$(json_of "${RESP_BODY}" | jq -r '.result.content[0].text // empty')"
-  expect_nonempty "fetch result content is non-empty" "${text}"
+  expect_nonempty "${label}fetch result content is non-empty" "${text}"
   if [[ "${text}" == *'"status":"ok"'* ]]; then
-    pass "fetch result contains the registry health payload"
+    pass "${label}fetch result contains the registry health payload"
   else
-    fail "fetch result does not contain the health payload: ${text:0:200}"
+    fail "${label}fetch result does not contain the health payload: ${text:0:200}"
   fi
-  expect_eq "fetch result is not an error" "false" "$(json_of "${RESP_BODY}" | jq -r '.result.isError // false')"
+  expect_eq "${label}fetch result is not an error" "false" "$(json_of "${RESP_BODY}" | jq -r '.result.isError // false')"
+  MCP_SESSION=""
+}
+
+# step_invoke: MCP handshake, tool discovery and a tool call on the open /mcp route.
+step_invoke() {
+  log "Step 5: invoke the MCP server through the gateway"
+  mcp_session_checks "" "${MCP_URL}"
 }
 
 # step_negative: unknown registry entry and unknown gateway path both return 404.
@@ -188,6 +212,72 @@ step_negative() {
   expect_eq "unknown registry entry returns 404" 404 "${RESP_STATUS}"
   http_get "${GW_BASE}/not-mcp"
   expect_eq "unknown gateway path returns 404" 404 "${RESP_STATUS}"
+}
+
+# secure_initialize_ok: succeed when an authenticated initialize is accepted (used to wait for the bucket to refill).
+secure_initialize_ok() {
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer ${SECURE_KEY}"
+  [[ "${RESP_STATUS}" == "200" && "${RESP_BODY}" != *"rate limit exceeded"* ]]
+}
+
+# step_secure: the API-key policy and the rate-limit policy are accepted and attached, /mcp-secure rejects
+# missing or wrong keys with 401, and a valid key runs the full MCP session.
+step_secure() {
+  log "Step 7: secured route /mcp-secure (API key and rate limit policies)"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-secure Accepted=True" route_condition_true mcp-secure Accepted
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-secure ResolvedRefs=True" route_condition_true mcp-secure ResolvedRefs
+  pass "HTTPRoute demo/mcp-secure: Accepted=True and ResolvedRefs=True"
+  local policy
+  for policy in mcp-secure-apikey mcp-secure-ratelimit; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${policy} Accepted=True" policy_condition_true "${policy}" Accepted
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${policy} Attached=True" policy_condition_true "${policy}" Attached
+    pass "AgentgatewayPolicy demo/${policy}: Accepted=True and Attached=True"
+  done
+
+  SECURE_URL="${GW_BASE}/mcp-secure"
+  SECURE_KEY="$(mcp_secure_key)"
+  expect_nonempty "API key read back from Secret ${MCP_SECURE_SECRET} (value not printed)" "${SECURE_KEY}"
+
+  MCP_SESSION=""
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)"
+  expect_eq "POST /mcp-secure without a key returns 401" 401 "${RESP_STATUS}"
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer not-the-key"
+  expect_eq "POST /mcp-secure with a wrong key returns 401" 401 "${RESP_STATUS}"
+
+  mcp_session_checks "mcp-secure: " "${SECURE_URL}" -H "Authorization: Bearer ${SECURE_KEY}"
+}
+
+# step_secure_ratelimit: one in-cluster burst of authenticated requests must hit the limit (HTTP 429, or the
+# MCP JSON-RPC "rate limit exceeded" error, which agentgateway returns with HTTP 200), then the bucket refills.
+step_secure_ratelimit() {
+  log "Step 8: rate limit on /mcp-secure (burst of ${E2E_RATE_BURST_REQUESTS} authenticated requests)"
+  local script='key="$1"; body="$2"; url="$3"; n="$4"; i=0
+while [ "$i" -lt "$n" ]; do
+  i=$((i + 1))
+  out="$(curl -sS -X POST -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
+    --data-binary "$body" -w "\n%{http_code}" "$url")"
+  code="$(printf "%s" "$out" | tail -n1)"
+  if [ "$code" = 429 ] || printf "%s" "$out" | grep -q "rate limit exceeded"; then echo "$code limited"; else echo "$code ok"; fi
+done'
+  local results ok_count limited_count
+  results="$(kc -n "${DEMO_NS}" exec -i "${E2E_CLIENT_POD}" -- sh -c "${script}" sh "${SECURE_KEY}" \
+    "$(mcp_initialize_body)" "${SECURE_URL}" "${E2E_RATE_BURST_REQUESTS}")"
+  ok_count="$(grep -c '^200 ok$' <<<"${results}" || true)"
+  limited_count="$(grep -c ' limited$' <<<"${results}" || true)"
+  printf '%s\n' "${results}" | sort | uniq -c | sed 's/^/  /'
+  if (( ok_count >= 1 )); then pass "burst: ${ok_count} request(s) accepted with HTTP 200"; else fail "burst: no request was accepted"; fi
+  if (( limited_count >= 1 )); then pass "burst: ${limited_count} request(s) rate limited (429 or rate limit error)"; else fail "burst: no request was rate limited"; fi
+  poll "${E2E_RATE_REFILL_TIMEOUT}" "rate limit bucket refilled on /mcp-secure" secure_initialize_ok
+  pass "rate limit bucket accepting requests again (authenticated initialize returned 200)"
+}
+
+# step_open_route_after_policies: the open /mcp route still works without a key once the secured policies exist.
+step_open_route_after_policies() {
+  log "Step 9: open route /mcp still needs no key after the policies are applied"
+  MCP_SESSION=""
+  mcp_post "${MCP_URL}" "$(mcp_initialize_body)"
+  expect_eq "POST /mcp without a key returns 200" 200 "${RESP_STATUS}"
 }
 
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
@@ -211,6 +301,9 @@ main() {
   step_discover
   step_invoke
   step_negative
+  step_secure
+  step_secure_ratelimit
+  step_open_route_after_policies
   if [[ "${profile}" == "kagent" ]]; then
     # shellcheck source=../profiles/kagent/e2e.sh
     source "${REPO_ROOT}/profiles/kagent/e2e.sh"

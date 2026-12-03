@@ -39,6 +39,10 @@ DEMO_NS="demo"
 DEMO_MCP_DEPLOY="mcp-website-fetcher"
 E2E_CLIENT_POD="e2e-client"
 CURL_IMAGE="curlimages/curl:8.18.0@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17"
+# Secured route /mcp-secure (manifests/demo/mcp-secure.yaml). The API key lives only in this Secret, which
+# ensure_mcp_secure_key creates at run time; nothing secret is committed.
+MCP_SECURE_SECRET="mcp-secure-apikey"
+MCP_SECURE_SECRET_KEY="api-key"
 
 # --- kagent profile (Ollama + kagent; no API keys) ---------------------------
 # Ollama image pinned by tag and digest (docker buildx imagetools inspect ollama/ollama:0.40.19).
@@ -68,6 +72,8 @@ ROLLOUT_TIMEOUT="300s"
 ROUTE_POLL_TIMEOUT=120
 E2E_LLM_TIMEOUT="${E2E_LLM_TIMEOUT:-300}"    # per LLM request, seconds (CPU inference is slow)
 E2E_AGENT_TIMEOUT="${E2E_AGENT_TIMEOUT:-300}" # per A2A call, seconds
+E2E_RATE_BURST_REQUESTS=30                    # authenticated requests fired in the rate-limit burst (limit is 5/s + burst 5)
+E2E_RATE_REFILL_TIMEOUT=30                    # seconds to wait for the /mcp-secure bucket to refill after the burst
 
 # --- Helpers ----------------------------------------------------------------
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -106,6 +112,45 @@ poll() {
     sleep 1
   done
   die "timed out after ${timeout}s waiting for: ${what}"
+}
+
+# ensure_mcp_secure_key: create the API key Secret once, with a random 48-hex-character key.
+# Re-runs keep the existing key, so clients and the E2E keep working. The key is never printed.
+ensure_mcp_secure_key() {
+  if kc -n "${DEMO_NS}" get secret "${MCP_SECURE_SECRET}" >/dev/null 2>&1; then
+    log "API key Secret ${MCP_SECURE_SECRET} exists; keeping its key"
+    return 0
+  fi
+  local key
+  key="$(openssl rand -hex 24)" || die "could not generate an API key (is openssl on PATH?)"
+  [[ -n "${key}" ]] || die "openssl returned an empty API key"
+  log "Creating API key Secret ${MCP_SECURE_SECRET} (value not printed)"
+  kc -n "${DEMO_NS}" create -f - >/dev/null <<EOF || die "creating Secret ${MCP_SECURE_SECRET} failed"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${MCP_SECURE_SECRET}
+  namespace: ${DEMO_NS}
+  labels:
+    app: mcp-secure
+type: Opaque
+stringData:
+  ${MCP_SECURE_SECRET_KEY}: ${key}
+EOF
+}
+
+# mcp_secure_key: print the current API key read back from the Secret (for scripts; never log the output).
+mcp_secure_key() {
+  kc -n "${DEMO_NS}" get secret "${MCP_SECURE_SECRET}" -o jsonpath="{.data.${MCP_SECURE_SECRET_KEY}}" | base64 -d
+}
+
+# apply_demo: idempotently apply the demo MCP server, the open /mcp route, and the secured /mcp-secure route
+# with its API key Secret and policies. Called by up.sh and e2e.sh.
+apply_demo() {
+  apply_manifest manifests/demo/mcp-server.yaml
+  apply_manifest manifests/demo/mcp-backend.yaml
+  ensure_mcp_secure_key
+  apply_manifest manifests/demo/mcp-secure.yaml
 }
 
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }

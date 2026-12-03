@@ -1,7 +1,12 @@
 # TODO
 
-- [ ] Add an `AgentgatewayPolicy` for authentication and rate limiting on `/mcp` and `/v1` (the
-      docs have guardrail and JWT examples; the lab has none).
+- [ ] Gateway policies for the LLM route `/v1`: token limits (`rateLimit.local[].tokens`) and prompt guards
+      (the docs have guardrail examples). Auth for `/v1` needs a decision: the kagent profile calls `/api`, not `/v1`.
+- [ ] JWT/OIDC authentication for MCP (`traffic.jwtAuthentication`), as a second option next to the API key on
+      `/mcp-secure`. Decide whether the open `/mcp` route should move behind auth (the registry and kagent use it).
+- [ ] Per-tool authorization with CEL (`traffic.authorization`, `mcp.methodName`, tool name) and per-caller rate
+      limits (`rateLimit.local[].key`, for example `jwt.sub`).
+- [ ] Global rate limiting with an Envoy rate limit service and Redis, for per-tool quotas across replicas.
 - [ ] Measure a clean kagent install from an empty Docker image cache and record it in the README.
 - [ ] Add CI that runs `scripts/up.sh` and `scripts/e2e.sh` (core and kagent) on a Linux runner.
 - [ ] Run kagent with a hosted LLM provider (needs an API key from the user; kagent v0.10.x only).
