@@ -29,6 +29,7 @@ Plan ~69% · 2026-12-03
 - Demo fleet: random 2–5 MCP servers routed through the gateway (M · built · 2026-12-03)
 - Demo fleet: random 2–5 kagent agents wired to the fleet MCPs (M · built · 2026-12-03)
 - Demo fleet: random 2–5 skills registered in the catalog (S · built · 2026-12-03)
+- Demo fleet: random 2–5 prompts registered in the catalog (S · built · 2026-12-04)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -94,18 +95,19 @@ proves the negative cases (`401` without a token, `403` for the roleless `lab-gu
 
 ## Demo fleet
 
-`scripts/fleet.sh` deploys a random fleet: **2–5 instances of each type** — MCP servers, agents and
-skills — all registered in agentregistry and served through the gateway. The MCP servers and the
-skills are part of the **core profile**; the agents are the **kagent profile** side (they need kagent
-and the in-cluster model). The counts are chosen randomly once and persisted in ConfigMap
-`fleet-counts` (namespace `demo`), so re-runs of `up.sh` and `e2e.sh` reconcile to the same fleet
-instead of picking new sizes; delete the ConfigMap to re-roll.
+`scripts/fleet.sh` deploys a random fleet: **2–5 instances of each type** — MCP servers, agents,
+skills and prompts — all registered in agentregistry and served through the gateway (where a runtime
+object applies). The MCP servers and the skills/prompts are part of the **core profile**; the agents
+are the **kagent profile** side (they need kagent and the in-cluster model). The counts are chosen
+randomly once and persisted in ConfigMap `fleet-counts` (namespace `demo`), so re-runs of `up.sh` and
+`e2e.sh` reconcile to the same fleet instead of picking new sizes; delete the ConfigMap to re-roll.
 
 | Type | Per instance | Where | Profile |
 |---|---|---|---|
 | MCP server | `mcp-fleet-<i>`: Deployment + Service (demo fetcher image), `AgentgatewayBackend`, `HTTPRoute /mcp-fleet-<i>`, catalog entry `gateway-fetch-mcp-<i>` via `POST /v0/apply` | `demo` namespace | core |
 | Agent | `fleet-agent-<i>`: declarative kagent `Agent` (model `lab-model`) whose tool is `RemoteMCPServer fleet-mcp-<i>` → gateway `/mcp-fleet-<i>` | `kagent` namespace | kagent |
 | Skill | `fleet-skill-<i>`: a metadata-only catalog `Skill` entry (the shape the `arctl` skill scaffold publishes) | agentregistry catalog only | core |
+| Prompt | `fleet-prompt-<i>`: a catalog `Prompt` entry with `spec.content` + description (the shape the `arctl` prompt scaffold publishes) | agentregistry catalog only | core |
 
 Decisions:
 
@@ -231,8 +233,8 @@ the profile explicitly: `scripts/e2e.sh core` on a kagent cluster runs only the 
 ## What the E2E proves
 
 Core (`scripts/e2e.sh`; 63 base checks plus the fleet — 14 checks per fleet MCP server, 3 per fleet
-skill and 2 for the fresh registration token, so the total varies with the random fleet size; 105 on
-the current 2/4 fleet):
+skill or prompt, and 2 for the fresh registration token, so the total varies with the random fleet
+size):
 
 1. Preflight: rollouts of agentgateway, the proxy, agentregistry, Keycloak and the demo MCP server (Keycloak
    is applied idempotently first, the demo routes and the secured registry route after that); `HTTPRoute
@@ -266,9 +268,10 @@ the current 2/4 fleet):
 10. The open route is unaffected: `POST /mcp` without a token still returns `200` after the policies apply.
 11. Fleet apply: the random-size fleet of MCP servers (2–5, counts persisted in ConfigMap `fleet-counts`)
     is applied, and every `HTTPRoute demo/mcp-fleet-<i>` is `Accepted`/`ResolvedRefs`.
-12. Fleet registration: every fleet MCP entry (`gateway-fetch-mcp-<i>`) and every fleet skill
-    (`fleet-skill-<i>`) is applied through the secured `/v0` route with a token (`created` on the first
-    run, `unchanged` on re-runs) and read back through the same route.
+12. Fleet registration: every fleet MCP entry (`gateway-fetch-mcp-<i>`), every fleet skill
+    (`fleet-skill-<i>`) and every fleet prompt (`fleet-prompt-<i>`) is applied through the secured
+    `/v0` route with a token (`created` on the first run, `unchanged` on re-runs) and read back
+    through the same route.
 13. Fleet sessions: a full MCP session (initialize, tools/list with `fetch`, tools/call fetch) on every
     fleet route.
 

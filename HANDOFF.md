@@ -18,8 +18,8 @@ Everything runs from `scripts/` with `up.sh`, `e2e.sh` and `down.sh`, each takin
 
 ```bash
 scripts/up.sh core        # or: kagent. Idempotent; safe to re-run.
-scripts/e2e.sh core       # last known: 105 checks with the current fleet (2 MCPs, 4 skills), exit 0
-scripts/e2e.sh kagent     # last known: 134 checks (core + 2 fleet agents), exit 0
+scripts/e2e.sh core       # last known: 114 checks with the current fleet (2 MCPs, 4 skills, 3 prompts), exit 0
+scripts/e2e.sh kagent     # last known: 143 checks (core + 2 fleet agents), exit 0
 scripts/down.sh           # deletes the cluster
 ```
 
@@ -34,7 +34,7 @@ scripts/down.sh           # deletes the cluster
 | Path | Purpose |
 |---|---|
 | `scripts/lib.sh` | All version pins and image digests, plus helpers: `kc`, `hc`, `render` (`@PLACEHOLDER@` tokens), `apply_manifest`, `poll`, `rollout_ok`, `ensure_random_secret`, `apply_keycloak`, `apply_demo`, `apply_llm_policies`, `apply_registry_route` |
-| `scripts/fleet.sh` | Demo fleet: random 2–5 instances each of MCP servers (core), skills (core, catalog-only) and agents (kagent side); counts persisted in ConfigMap `fleet-counts` (ns demo) |
+| `scripts/fleet.sh` | Demo fleet: random 2–5 instances each of MCP servers (core), skills and prompts (core, catalog-only) and agents (kagent side); counts persisted in ConfigMap `fleet-counts` (ns demo) |
 | `scripts/up.sh`, `e2e.sh`, `down.sh` | Install, verify, tear down |
 | `manifests/gateway.yaml` | Gateway `agentgateway-proxy` (ClusterIP via `AgentgatewayParameters`) |
 | `manifests/demo/` | Demo MCP server, backend, open `/mcp` route, secured `/mcp-secure` route and policies, registry entry, `e2e-client` curl pod |

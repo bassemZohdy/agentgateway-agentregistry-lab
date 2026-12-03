@@ -385,10 +385,10 @@ step_fleet_apply() {
   done
 }
 
-# step_fleet_register: register the fleet MCP entries and skills in the catalog through the secured
-# /v0 route (a fresh token), then read each entry back through the same route.
+# step_fleet_register: register the fleet MCP entries, skills and prompts in the catalog through the
+# secured /v0 route (a fresh token), then read each entry back through the same route.
 step_fleet_register() {
-  log "Step 12: register ${FLEET_MCP} fleet MCP entries and ${FLEET_SKILLS} skills through the secured /v0 route"
+  log "Step 12: register ${FLEET_MCP} fleet MCP entries, ${FLEET_SKILLS} skills and ${FLEET_PROMPTS} prompts through the secured /v0 route"
   fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
   local auth=(-H "Authorization: Bearer ${OIDC_TOKEN}")
   local tmp i
@@ -408,6 +408,14 @@ step_fleet_register() {
     expect_apply_ok "fleet skill fleet-skill-${i} apply result" "${RESP_BODY}"
     http_get "${GW_REG_BASE}/skills/fleet-skill-${i}" ${auth[@]+"${auth[@]}"}
     expect_eq "fleet skill fleet-skill-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  for ((i = 1; i <= FLEET_PROMPTS; i++)); do
+    fleet_prompt_yaml "${i}" > "${tmp}/prompt-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/prompt-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet prompt fleet-prompt-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet prompt fleet-prompt-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/prompts/fleet-prompt-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet prompt fleet-prompt-${i} is registered" 200 "${RESP_STATUS}"
   done
   rm -rf "${tmp}"
 }

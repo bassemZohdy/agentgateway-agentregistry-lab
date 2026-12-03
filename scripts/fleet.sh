@@ -19,6 +19,8 @@
 #                            Skills are referenced artifacts (git sources or scaffolded skill.yaml),
 #                            not runtime objects; the registry scaffold publishes exactly this shape.
 #                            Part of the CORE profile (catalog registration only).
+#   PROMPT fleet-prompt-<i>  a catalog Prompt entry (spec.content + description, the shape the arctl
+#                            prompt scaffold publishes). Part of the CORE profile (catalog only).
 #
 # Registry Agent artifacts are deliberately NOT registered for the fleet agents: a catalog Agent needs
 # a built OCI image (or git source), which the lab does not build (see README "Not included").
@@ -28,28 +30,37 @@
 
 FLEET_MIN=2
 FLEET_MAX=5
-FLEET_COUNTS_CONFIGMAP="fleet-counts"   # namespace demo; holds keys mcps, agents, skills
+FLEET_COUNTS_CONFIGMAP="fleet-counts"   # namespace demo; holds keys mcps, agents, skills, prompts
 
 # ensure_fleet_counts: read the persisted fleet sizes, or pick them randomly once and store them.
-# Sets FLEET_MCP, FLEET_AGENTS and FLEET_SKILLS (each in FLEET_MIN..FLEET_MAX).
+# Sets FLEET_MCP, FLEET_AGENTS, FLEET_SKILLS and FLEET_PROMPTS (each in FLEET_MIN..FLEET_MAX).
+# A ConfigMap from before prompts joined the fleet has no prompts key; it is patched once.
 ensure_fleet_counts() {
   local range=$((FLEET_MAX - FLEET_MIN + 1)) cm="${FLEET_COUNTS_CONFIGMAP}"
   if kc -n "${DEMO_NS}" get configmap "${cm}" >/dev/null 2>&1; then
     FLEET_MCP="$(kc -n "${DEMO_NS}" get configmap "${cm}" -o jsonpath='{.data.mcps}')"
     FLEET_AGENTS="$(kc -n "${DEMO_NS}" get configmap "${cm}" -o jsonpath='{.data.agents}')"
     FLEET_SKILLS="$(kc -n "${DEMO_NS}" get configmap "${cm}" -o jsonpath='{.data.skills}')"
-    log "Fleet counts already chosen: ${FLEET_MCP} MCP servers, ${FLEET_AGENTS} agents, ${FLEET_SKILLS} skills"
+    FLEET_PROMPTS="$(kc -n "${DEMO_NS}" get configmap "${cm}" -o jsonpath='{.data.prompts}')"
+    if [[ -z "${FLEET_PROMPTS}" ]]; then
+      FLEET_PROMPTS=$(( (RANDOM % range) + FLEET_MIN ))
+      kc -n "${DEMO_NS}" patch configmap "${cm}" -p "{\"data\":{\"prompts\":\"${FLEET_PROMPTS}\"}}" >/dev/null \
+        || die "patching ConfigMap ${cm} with the prompts count failed"
+      log "ConfigMap ${cm} had no prompts key (older fleet); added prompts=${FLEET_PROMPTS}"
+    fi
+    log "Fleet counts already chosen: ${FLEET_MCP} MCP servers, ${FLEET_AGENTS} agents, ${FLEET_SKILLS} skills, ${FLEET_PROMPTS} prompts"
   else
     FLEET_MCP=$(( (RANDOM % range) + FLEET_MIN ))
     FLEET_AGENTS=$(( (RANDOM % range) + FLEET_MIN ))
     FLEET_SKILLS=$(( (RANDOM % range) + FLEET_MIN ))
-    log "Chosen fleet counts: ${FLEET_MCP} MCP servers, ${FLEET_AGENTS} agents, ${FLEET_SKILLS} skills"
+    FLEET_PROMPTS=$(( (RANDOM % range) + FLEET_MIN ))
+    log "Chosen fleet counts: ${FLEET_MCP} MCP servers, ${FLEET_AGENTS} agents, ${FLEET_SKILLS} skills, ${FLEET_PROMPTS} prompts"
     kc -n "${DEMO_NS}" create configmap "${cm}" \
       --from-literal="mcps=${FLEET_MCP}" --from-literal="agents=${FLEET_AGENTS}" \
-      --from-literal="skills=${FLEET_SKILLS}" >/dev/null \
+      --from-literal="skills=${FLEET_SKILLS}" --from-literal="prompts=${FLEET_PROMPTS}" >/dev/null \
       || die "creating ConfigMap ${cm} failed"
   fi
-  for v in FLEET_MCP FLEET_AGENTS FLEET_SKILLS; do
+  for v in FLEET_MCP FLEET_AGENTS FLEET_SKILLS FLEET_PROMPTS; do
     local n="${!v}"
     [[ "${n}" =~ ^[0-9]+$ && n -ge FLEET_MIN && n -le FLEET_MAX ]] \
       || die "${v}=${n} is outside ${FLEET_MIN}..${FLEET_MAX}"
@@ -206,6 +217,23 @@ metadata:
 spec:
   title: Fleet skill ${i}
   description: Demo skill ${i} registered by the agw-registry lab fleet
+EOF
+}
+
+# fleet_prompt_yaml <i>: the agentregistry catalog entry of fleet prompt <i> (content + description,
+# the same shape the arctl prompt scaffold publishes).
+fleet_prompt_yaml() {
+  local i="$1"
+  cat <<EOF
+apiVersion: ar.dev/v1alpha1
+kind: Prompt
+metadata:
+  name: fleet-prompt-${i}
+spec:
+  description: Demo system prompt ${i} registered by the agw-registry lab fleet
+  content: |-
+    You are fleet prompt ${i}, a concise demo assistant registered in agentregistry.
+    Answer in one short sentence.
 EOF
 }
 
