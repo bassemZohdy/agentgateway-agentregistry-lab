@@ -8,6 +8,24 @@ scenario that proves they work together. An optional profile adds a small in-clu
 
 No API keys, accounts or secrets are needed.
 
+## Features
+
+Plan ~58% · 2026-12-03
+
+- Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
+- Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
+- kagent profile install (L · built · 2026-12-03)
+- In-cluster Ollama with a swappable model (M · built · 2026-12-03)
+- LLM routing through the gateway, `/v1` and `/api` (S · built · 2026-12-03)
+- kagent E2E (M · built · 2026-12-03)
+- Idempotent re-runs of `up.sh` and `e2e.sh` (S · built · 2026-12-03)
+- Optional UI port-forwards (S · built · 2026-12-03)
+- Teardown, `scripts/down.sh` (S · built · 2026-12-03)
+- Gateway auth and rate limiting on `/mcp` and `/v1` (M · planned · 2026-12-03)
+- CI on a Linux runner (M · planned · 2026-12-03)
+- kagent with a hosted LLM (S · planned · 2026-12-03)
+- Registry deploy-to-runtime (L · planned · 2026-12-03)
+
 ## Architecture
 
 ```
