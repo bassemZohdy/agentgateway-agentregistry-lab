@@ -77,6 +77,8 @@ install_llm() {
   rollout_ok "${LLM_NS}" "${OLLAMA_DEPLOY}" "${LLM_ROLLOUT_TIMEOUT}"
   log "Routing LLM traffic through agentgateway"
   apply_manifest profiles/kagent/manifests/llm-route.yaml
+  log "Applying LLM policies on /v1 (prompt guard and request limit; /api is not limited)"
+  apply_llm_policies
 }
 
 # install_kagent: install kagent 0.10.x with Ollama as the default provider through the gateway.

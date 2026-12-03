@@ -11,7 +11,7 @@ generated on your machine when the lab starts and stored only in the cluster (se
 
 ## Features
 
-Plan ~57% · 2026-12-03
+Plan ~63% · 2026-12-03
 
 - Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
 - Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
@@ -23,7 +23,7 @@ Plan ~57% · 2026-12-03
 - Optional UI port-forwards (S · built · 2026-12-03)
 - Teardown, `scripts/down.sh` (S · built · 2026-12-03)
 - Gateway API key auth and rate limiting on MCP, `/mcp-secure` (M · built · 2026-12-03)
-- Gateway policies for LLM traffic on `/v1`: auth, token limits, prompt guards (M · planned · 2026-12-03)
+- Gateway policies for LLM traffic on `/v1`: prompt guard and request limit (M · built · 2026-12-03)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -38,7 +38,7 @@ Plan ~57% · 2026-12-03
  ----------------------- HTTP ------>  | agentgateway-proxy       |           | agentregistry   |
    /mcp         (MCP, open)            |  HTTPRoute demo/mcp      |           |  :12121 REST    |
    /mcp-secure  (MCP, API key, limit)  |  HTTPRoute demo/mcp-secure           |  :31313 MCP     |
-   /v1          (OpenAI-style chat)    |  HTTPRoute llm/ollama-v1 |           +-----------------+
+   /v1          (chat+guard+limit)    |  HTTPRoute llm/ollama-v1 |           +-----------------+
    /api         (Ollama native)        |  HTTPRoute llm/ollama-native
                                        +-----|--------|---------+
                                              |        |
@@ -81,7 +81,8 @@ scripts/down.sh                              # delete the cluster
 
 `up.sh` is idempotent: re-running it reuses the cluster and re-applies every pinned version. `e2e.sh`
 can be re-run as many times as you like; it does not change state other than re-applying the
-registry entry (which reports `unchanged` on repeats), the demo manifests and policies, and the
+registry entry (which reports `unchanged` on repeats), the demo manifests and policies (and the `/v1` policies
+in the kagent profile), and the
 `/mcp-secure` Secret, which is created only when it is missing. Both scripts apply the demo routes, so
 `e2e.sh` also works on a cluster brought up by an earlier version of `up.sh`.
 
@@ -108,6 +109,44 @@ curl -i -X POST http://localhost:8080/mcp-secure \
 
 Without the header the response is `401`. To rotate the key, delete the Secret and run `scripts/up.sh`: it creates
 a new key, and clients must read it again.
+
+## Gateway policies on the LLM route `/v1`
+
+The kagent profile adds two `AgentgatewayPolicy` objects on the `/v1` route (`HTTPRoute llm/ollama-v1`),
+defined in `profiles/kagent/manifests/llm-policies.yaml`:
+
+- `llm-v1-promptguard`: a request whose messages contain `LAB-FORBIDDEN-PHRASE` gets `403` with the body
+  `Request blocked by the lab prompt guard.`, and the request never reaches Ollama. The trigger is a made-up
+  marker, not personal data.
+- `llm-v1-ratelimit`: a local limit of 5 requests per second with a burst of 5. A request over the limit gets
+  `429` with the body `rate limit exceeded`.
+
+Decisions:
+
+- **No authentication on `/v1`.** The kagent agent calls `/api`, not `/v1`, and the lab's clients run in the
+  cluster. A key would need a second Secret and a client change with no caller to use it. Revisit this if
+  `/v1` is ever exposed outside the cluster.
+- **`/api` has no policy**, so the kagent agent's Ollama traffic is neither guarded nor limited.
+- **No token budget yet.** A token window in `Minutes` or `Hours` would stay drained across E2E re-runs. See `TODO.md`.
+
+Try it by hand with the gateway forwarded to `localhost:8080` (the port-forward from the section above, on the
+`agentgateway-proxy` deployment; the kagent profile must be up):
+
+```sh
+# Prompt guard: 403 and the guard message. The same request without the trigger returns 200.
+curl -i -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"LAB-FORBIDDEN-PHRASE Reply with one short word: pong"}],"max_tokens":16}'
+
+# Request limit: 30 parallel requests. Expect roughly 10 lines of 200 and the rest 429 (the split varies with timing).
+for i in $(seq 1 30); do
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"Reply with one short word: pong"}],"max_tokens":1}' &
+done | sort | uniq -c; wait
+```
+
+The limit refills after about a second. Parallel requests matter: a sequential loop finishes each request before
+the bucket refills, so it does not trip the limit.
 
 ## Profiles
 
@@ -147,9 +186,16 @@ Core (`scripts/e2e.sh`, 41 checks):
    until an authenticated request is accepted again, so later checks do not start in the limited state.
 9. The open route is unaffected: `POST /mcp` without a key still returns `200` after the policies apply.
 
-Kagent profile (`profiles/kagent/e2e.sh`, 15 more checks):
+Kagent profile (`profiles/kagent/e2e.sh`, 22 more checks):
 
+- f. The two `/v1` policies, `llm-v1-promptguard` and `llm-v1-ratelimit`, are `Accepted` and `Attached`. The
+  E2E applies them too, so `e2e.sh kagent` also works on a cluster set up by 0.3.0.
 - a. Ollama is ready and lists the model; a direct chat completion through `/v1` returns non-empty content.
+- b. A normal chat completion through `/v1` returns `200` with non-empty content, so the guard lets it through.
+- b2. A prompt with the trigger is rejected by the gateway: `403` and the guard message. The 403 comes from the
+  gateway, so the request never reaches Ollama.
+- b3. One parallel burst of 30 `/v1` requests: at least one returns `200` and at least one `429`. Then a tiny
+  request returns `200` again, so later checks start with a refilled bucket.
 - c. `ModelConfig` is `Accepted`, the `RemoteMCPServer` has discovered `fetch`, and the agent is `Ready`.
 - d. The agent answers over kagent's A2A endpoint (`message/send`) with non-empty text. The wording is not asserted (small model).
 - e. The gateway access log shows requests on both `/v1/chat/completions` and `/api/chat`, proving the traffic crossed the gateway.
@@ -222,6 +268,7 @@ manifests/gateway.yaml                  Gateway agentgateway-proxy (ClusterIP vi
 manifests/demo/                         demo namespace: MCP server, backend + open route, registry entry, e2e client
 manifests/demo/mcp-secure.yaml          secured route /mcp-secure and its two AgentgatewayPolicy objects
 profiles/kagent/manifests/              Ollama, LLM routes, kagent ModelConfig/RemoteMCPServer/Agent
+profiles/kagent/manifests/llm-policies.yaml  prompt guard and request limit on the /v1 route (namespace llm)
 profiles/kagent/helm/kagent-values.yaml kagent chart overrides (demo agents and Grafana MCP disabled)
 profiles/kagent/e2e.sh                  kagent-profile checks, sourced by scripts/e2e.sh
 scripts/lib.sh                          helpers and ALL version pins
@@ -235,8 +282,9 @@ scripts/down.sh                         delete the cluster
 - The kagent **runtime that uses a hosted LLM** (OpenAI, Anthropic): this lab uses only the in-cluster Ollama.
 - **agentregistry deploy-to-runtime** (deploying a published agent or MCP server from the registry):
   the registry entry is only registered and discovered, not deployed.
-- Authentication on the open `/mcp` route (kept open on purpose, for the registry and kagent), and any auth or
-  rate limiting on the LLM routes `/v1` and `/api`. JWT/OIDC, per-tool authorization and global rate limiting
+- Authentication on the open `/mcp` route (kept open on purpose, for the registry and kagent), and on `/v1`
+  (a deliberate choice, see [Gateway policies on the LLM route `/v1`](#gateway-policies-on-the-llm-route-v1)).
+  `/api` has no policy. Token budgets on `/v1`, JWT/OIDC, per-tool authorization and global rate limiting
   are not built either (see `TODO.md`).
 - CI.
 
@@ -265,6 +313,11 @@ Each step follows these official pages (fetched as markdown while building the l
     (the older path `security/apikey/` now redirects here)
   - Rate limiting for MCP (local `rateLimit`, HTTPRoute target, 429 behavior for MCP requests):
     https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/rate-limit.md
+  - Prompt guard with regex (`backend.ai.promptGuard.request[].regex` with `action: Reject`, `response.statusCode` and
+    `message`): https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/guardrails/regex.md
+  - Local request limit on LLM routes (`traffic.rateLimit.local[].requests`, `unit`, `burst`):
+    https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/rate-limit.md
+    (the `llm-v1-*` fields were also checked with `kubectl explain` on 1.8.1)
 - agentregistry:
   - Kubernetes install (bundled PostgreSQL, port-forward): https://aregistry.ai/docs/setup/kubernetes.md
   - Remote MCP servers (`MCPServer` with `remote.type`/`url`): https://aregistry.ai/docs/mcp/remote.md

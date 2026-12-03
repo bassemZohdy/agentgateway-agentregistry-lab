@@ -113,9 +113,10 @@ route_condition_true() {
     | jq -e --arg t "$2" '[.status.parents[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
-# policy_condition_true <policy> <type>: succeed when the AgentgatewayPolicy has the condition on any ancestor with status True.
+# policy_condition_true <policy> <type> [namespace]: succeed when the AgentgatewayPolicy has the condition on any
+# ancestor with status True. The namespace defaults to the demo namespace (the MCP policies).
 policy_condition_true() {
-  kc -n "${DEMO_NS}" get agentgatewaypolicy "$1" -o json \
+  kc -n "${3:-${DEMO_NS}}" get agentgatewaypolicy "$1" -o json \
     | jq -e --arg t "$2" '[.status.ancestors[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 

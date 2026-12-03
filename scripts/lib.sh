@@ -74,6 +74,11 @@ E2E_LLM_TIMEOUT="${E2E_LLM_TIMEOUT:-300}"    # per LLM request, seconds (CPU inf
 E2E_AGENT_TIMEOUT="${E2E_AGENT_TIMEOUT:-300}" # per A2A call, seconds
 E2E_RATE_BURST_REQUESTS=30                    # authenticated requests fired in the rate-limit burst (limit is 5/s + burst 5)
 E2E_RATE_REFILL_TIMEOUT=30                    # seconds to wait for the /mcp-secure bucket to refill after the burst
+E2E_LLM_BURST_REQUESTS=30                     # parallel /v1 requests in the LLM request-limit burst (limit is 5/s + burst 5)
+
+# /v1 prompt guard (profiles/kagent/manifests/llm-policies.yaml). The trigger is a made-up marker, not personal data.
+LLM_GUARD_TRIGGER="LAB-FORBIDDEN-PHRASE"
+LLM_GUARD_MESSAGE="Request blocked by the lab prompt guard."
 
 # --- Helpers ----------------------------------------------------------------
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -90,7 +95,9 @@ render() {
   sed -e "s|@DEMO_MCP_IMAGE@|${DEMO_MCP_IMAGE}|g" \
       -e "s|@CURL_IMAGE@|${CURL_IMAGE}|g" \
       -e "s|@OLLAMA_IMAGE@|${OLLAMA_IMAGE}|g" \
-      -e "s|@LLM_MODEL@|${LLM_MODEL}|g" "$1"
+      -e "s|@LLM_MODEL@|${LLM_MODEL}|g" \
+      -e "s|@LLM_GUARD_TRIGGER@|${LLM_GUARD_TRIGGER}|g" \
+      -e "s|@LLM_GUARD_MESSAGE@|${LLM_GUARD_MESSAGE}|g" "$1"
 }
 
 # apply_manifest <file>: render and server-side apply one manifest file.
@@ -151,6 +158,12 @@ apply_demo() {
   apply_manifest manifests/demo/mcp-backend.yaml
   ensure_mcp_secure_key
   apply_manifest manifests/demo/mcp-secure.yaml
+}
+
+# apply_llm_policies: idempotently apply the prompt guard and request limit on the /v1 route (ollama-v1, ns llm).
+# Called by up.sh (kagent profile) and by profiles/kagent/e2e.sh. Needs the /v1 route to exist first.
+apply_llm_policies() {
+  apply_manifest profiles/kagent/manifests/llm-policies.yaml
 }
 
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }

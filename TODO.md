@@ -1,7 +1,9 @@
 # TODO
 
-- [ ] Gateway policies for the LLM route `/v1`: token limits (`rateLimit.local[].tokens`) and prompt guards
-      (the docs have guardrail examples). Auth for `/v1` needs a decision: the kagent profile calls `/api`, not `/v1`.
+- [ ] Token budgets on the LLM route `/v1` (`rateLimit.local[].tokens`) that stay re-runnable: a `Minutes` or `Hours`
+      window stays drained across E2E re-runs. Decide how the E2E resets or waits for the window first.
+- [ ] Auth for `/v1` (API key or JWT). Not built on purpose: the kagent profile calls `/api`, and the lab's clients are in
+      the cluster. Revisit if `/v1` is exposed outside the cluster.
 - [ ] JWT/OIDC authentication for MCP (`traffic.jwtAuthentication`), as a second option next to the API key on
       `/mcp-secure`. Decide whether the open `/mcp` route should move behind auth (the registry and kagent use it).
 - [ ] Per-tool authorization with CEL (`traffic.authorization`, `mcp.methodName`, tool name) and per-caller rate
