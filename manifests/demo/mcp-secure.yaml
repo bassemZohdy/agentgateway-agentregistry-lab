@@ -1,0 +1,59 @@
+# Secured MCP route: the same demo MCP server as /mcp, behind an API key and a local rate limit.
+# The API key Secret (mcp-secure-apikey, key "api-key") is NOT in this file: scripts/lib.sh
+# (ensure_mcp_secure_key) creates it at run time with a random value, once.
+# Sources:
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/security/extauth/apikey.md
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/rate-limit.md
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp-secure
+  namespace: demo
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mcp-secure
+      backendRefs:
+        - name: mcp-backend
+          group: agentgateway.dev
+          kind: AgentgatewayBackend
+---
+# Client sends "Authorization: Bearer <key>". Strict: a missing or wrong key gets 401.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-secure-apikey
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: mcp-secure
+  traffic:
+    apiKeyAuthentication:
+      mode: Strict
+      secretRef:
+        name: mcp-secure-apikey
+---
+# Local (per proxy) rate limit: 5 requests per second, bucket of 5 + 5 burst.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-secure-ratelimit
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: mcp-secure
+  traffic:
+    rateLimit:
+      local:
+        - requests: 5
+          unit: Seconds
+          burst: 5
