@@ -26,6 +26,9 @@ Plan ~69% · 2026-12-03
 - Keycloak OIDC/JWT authn + role-based authz on MCP, `/mcp-secure` (M · built · 2026-12-03)
 - Gateway policies for LLM traffic on `/v1`: prompt guard and request limit (M · built · 2026-12-03)
 - Secured registry API route, `/v0` through the gateway (M · built · 2026-12-03)
+- Demo fleet: random 2–5 MCP servers routed through the gateway (M · built · 2026-12-03)
+- Demo fleet: random 2–5 kagent agents wired to the fleet MCPs (M · built · 2026-12-03)
+- Demo fleet: random 2–5 skills registered in the catalog (S · built · 2026-12-03)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -88,6 +91,36 @@ Decisions:
 
 The E2E registers and discovers the catalog entry through this route (a token on every call), and
 proves the negative cases (`401` without a token, `403` for the roleless `lab-guest` token).
+
+## Demo fleet
+
+`scripts/fleet.sh` deploys a random fleet: **2–5 instances of each type** — MCP servers, agents and
+skills — all registered in agentregistry and served through the gateway. The MCP servers and the
+skills are part of the **core profile**; the agents are the **kagent profile** side (they need kagent
+and the in-cluster model). The counts are chosen randomly once and persisted in ConfigMap
+`fleet-counts` (namespace `demo`), so re-runs of `up.sh` and `e2e.sh` reconcile to the same fleet
+instead of picking new sizes; delete the ConfigMap to re-roll.
+
+| Type | Per instance | Where | Profile |
+|---|---|---|---|
+| MCP server | `mcp-fleet-<i>`: Deployment + Service (demo fetcher image), `AgentgatewayBackend`, `HTTPRoute /mcp-fleet-<i>`, catalog entry `gateway-fetch-mcp-<i>` via `POST /v0/apply` | `demo` namespace | core |
+| Agent | `fleet-agent-<i>`: declarative kagent `Agent` (model `lab-model`) whose tool is `RemoteMCPServer fleet-mcp-<i>` → gateway `/mcp-fleet-<i>` | `kagent` namespace | kagent |
+| Skill | `fleet-skill-<i>`: a metadata-only catalog `Skill` entry (the shape the `arctl` skill scaffold publishes) | agentregistry catalog only | core |
+
+Decisions:
+
+- **Skills are catalog-only.** A skill is a referenced artifact (instructions), not a runtime object;
+  there is nothing to deploy for it. Its entry needs only `metadata.name` and `spec.title/description`.
+- **No registry `Agent` artifacts for the fleet.** A catalog Agent requires a built OCI image (or a git
+  source); the lab builds no images. The fleet agents are kagent Agents, visible in the kagent UI and
+  backed by the in-cluster Ollama model.
+- **The 0.5B model is a smoke test** (see [Model choice](#model-choice)): the fleet agents' E2E checks
+  readiness and MCP discovery, not tool calling.
+
+The E2E applies the fleet, registers every entry through the secured `/v0` route with a token, and
+runs a full MCP session on every fleet route (core steps 11–13); the kagent profile additionally
+checks that every fleet agent is `Ready` with its `RemoteMCPServer` having discovered `fetch`. The
+check count therefore varies with the fleet size.
 
 ## Prerequisites
 
@@ -197,7 +230,9 @@ the profile explicitly: `scripts/e2e.sh core` on a kagent cluster runs only the 
 
 ## What the E2E proves
 
-Core (`scripts/e2e.sh`, 63 checks):
+Core (`scripts/e2e.sh`; 63 base checks plus the fleet — 14 checks per fleet MCP server, 3 per fleet
+skill and 2 for the fresh registration token, so the total varies with the random fleet size; 105 on
+the current 2/4 fleet):
 
 1. Preflight: rollouts of agentgateway, the proxy, agentregistry, Keycloak and the demo MCP server (Keycloak
    is applied idempotently first, the demo routes and the secured registry route after that); `HTTPRoute
@@ -229,8 +264,16 @@ Core (`scripts/e2e.sh`, 63 checks):
    (`rate limit exceeded`) with HTTP `200`, not as HTTP `429`. The check accepts either form. Then it waits
    until an authenticated request is accepted again, so later checks do not start in the limited state.
 10. The open route is unaffected: `POST /mcp` without a token still returns `200` after the policies apply.
+11. Fleet apply: the random-size fleet of MCP servers (2–5, counts persisted in ConfigMap `fleet-counts`)
+    is applied, and every `HTTPRoute demo/mcp-fleet-<i>` is `Accepted`/`ResolvedRefs`.
+12. Fleet registration: every fleet MCP entry (`gateway-fetch-mcp-<i>`) and every fleet skill
+    (`fleet-skill-<i>`) is applied through the secured `/v0` route with a token (`created` on the first
+    run, `unchanged` on re-runs) and read back through the same route.
+13. Fleet sessions: a full MCP session (initialize, tools/list with `fetch`, tools/call fetch) on every
+    fleet route.
 
-Kagent profile (`profiles/kagent/e2e.sh`, 25 more checks):
+Kagent profile (`profiles/kagent/e2e.sh`, 25 base checks plus 2 per fleet agent; the fleet agents are
+applied here, after the core steps):
 
 - f. The two `/v1` policies, `llm-v1-promptguard` and `llm-v1-ratelimit`, are `Accepted` and `Attached`. The
   E2E applies them too, so `e2e.sh kagent` also works on a cluster set up by 0.3.0.
@@ -246,6 +289,8 @@ Kagent profile (`profiles/kagent/e2e.sh`, 25 more checks):
 - g. `GET /v0/runtimes` lists `kubernetes-default` of type `Kubernetes` (both directly in-cluster without a
   token, the kagent path, and through the secured gateway route with a fresh `lab-agent` token), and the
   kagent `RemoteMCPServer` URL equals the registry URL.
+- h. The fleet agents (2–5, the kagent side of the fleet): every `Agent fleet-agent-<i>` is `Ready`, its
+  `RemoteMCPServer fleet-mcp-<i>` discovered `fetch` through the gateway, and its rollout is complete.
 
 Every check prints `PASS:` or `FAIL:`. The first failure exits non-zero.
 
@@ -323,6 +368,7 @@ profiles/kagent/manifests/llm-policies.yaml  prompt guard and request limit on t
 profiles/kagent/helm/kagent-values.yaml kagent chart overrides (demo agents and Grafana MCP disabled)
 profiles/kagent/e2e.sh                  kagent-profile checks, sourced by scripts/e2e.sh
 scripts/lib.sh                          helpers and ALL version pins
+scripts/fleet.sh                        demo fleet generators (random 2-5 MCP servers, agents, skills; counts in ConfigMap fleet-counts)
 scripts/up.sh [core|kagent]             create and install (idempotent)
 scripts/e2e.sh [core|kagent]            end-to-end scenario (exit 0 on success)
 scripts/down.sh                         delete the cluster

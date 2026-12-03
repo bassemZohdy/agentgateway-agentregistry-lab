@@ -162,7 +162,8 @@ step_kagent_registry() {
     "$(kc -n "${KAGENT_NS}" get remotemcpserver "${KAGENT_MCP_SERVER}" -o jsonpath='{.spec.url}')"
 }
 
-# kagent_steps: run the kagent checks in order.
+# kagent_steps: run the kagent checks in order. The fleet MCP servers and skills are already checked
+# by the core steps (11-13); this profile adds the fleet agents (the kagent side of the fleet).
 kagent_steps() {
   step_kagent_policies
   step_kagent_llm
@@ -172,4 +173,22 @@ kagent_steps() {
   step_kagent_a2a
   step_kagent_gateway_evidence
   step_kagent_registry
+  step_fleet_agents
+}
+
+# step_fleet_agents: every fleet agent is Ready and its RemoteMCPServer discovered the fetch tool.
+# The counts were set by the core fleet steps (ensure_fleet_counts); apply_fleet_agents is idempotent
+# and also called by up.sh kagent.
+step_fleet_agents() {
+  log "Fleet step 4: ${FLEET_AGENTS} fleet agent(s) healthy (the kagent side of the fleet)"
+  apply_fleet_agents
+  local i
+  for ((i = 1; i <= FLEET_AGENTS; i++)); do
+    poll 180 "RemoteMCPServer fleet-mcp-${i} discovered tool fetch" \
+      bash -c "kubectl --context ${KUBE_CONTEXT} -n ${KAGENT_NS} get remotemcpserver fleet-mcp-${i} -o json | jq -e '[.. | objects | .name? // empty] | index(\"fetch\")'"
+    pass "RemoteMCPServer fleet-mcp-${i} discovered the fetch tool"
+    poll 300 "Agent fleet-agent-${i} Ready" \
+      bash -c "kubectl --context ${KUBE_CONTEXT} -n ${KAGENT_NS} get agent fleet-agent-${i} -o json | jq -e '.status.conditions[]? | select(.type == \"Ready\" and .status == \"True\")'"
+    pass "Agent fleet-agent-${i} is Ready"
+  done
 }

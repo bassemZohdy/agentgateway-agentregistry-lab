@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-03
+
+### Added
+- Demo fleet (`scripts/fleet.sh`): a random 2–5 instances of each artifact type — MCP servers, agents
+  and skills — served through agentgateway and registered in agentregistry. The counts are chosen
+  randomly once and persisted in ConfigMap `fleet-counts` (namespace `demo`), so re-runs reconcile to
+  the same fleet; delete the ConfigMap to re-roll.
+  - Fleet MCP server `mcp-fleet-<i>` (core profile): Deployment + Service (demo fetcher image),
+    `AgentgatewayBackend`, `HTTPRoute /mcp-fleet-<i>` on the gateway, and catalog entry
+    `gateway-fetch-mcp-<i>` registered through the secured `/v0` route with a token.
+  - Fleet agent `fleet-agent-<i>` (kagent profile): declarative kagent `Agent` (model `lab-model`)
+    whose tool is `RemoteMCPServer fleet-mcp-<i>` → gateway `/mcp-fleet-<i>`. Applied after
+    `install_kagent` and checked by the kagent E2E (Ready + MCP discovery; the 0.5B model is a smoke
+    test, so tool calling is not asserted).
+  - Fleet skill `fleet-skill-<i>` (core profile): a metadata-only catalog `Skill` entry (the shape the
+    `arctl` skill scaffold publishes). Skills are referenced artifacts, not runtime objects.
+  - Registry `Agent` artifacts are deliberately not registered for the fleet: a catalog Agent needs a
+    built OCI image or git source, and the lab builds no images (see README "Not included").
+- `apply_fleet_mcps` / `apply_fleet_agents` in `scripts/fleet.sh`; `up.sh` applies the MCP servers in
+  the core path and the agents in the kagent path.
+- E2E fleet checks: fleet route acceptance, per-instance apply + read-back through the secured `/v0`
+  route, a full MCP session on every fleet route (core steps 11–13), and kagent fleet-agent readiness.
+  Check counts now vary with the fleet size (14 checks per fleet MCP and 3 per fleet skill in the core
+  profile, 2 per fleet agent in the kagent profile). Verified: `e2e.sh core` 105 checks and
+  `e2e.sh kagent` 134 checks on the live cluster with a 2/2/4 fleet, both exit 0.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

@@ -5,6 +5,9 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# Demo fleet: MCP servers (core) and agents (kagent profile); sourced for apply_fleet_*.
+# shellcheck source=fleet.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fleet.sh"
 
 # check_memory: warn when Docker has less memory than the kagent profile needs.
 check_memory() {
@@ -125,9 +128,13 @@ main() {
   install_agentregistry
   install_keycloak
   install_demo
+  log "Applying the demo fleet MCP servers (random counts, persisted once in a ConfigMap)"
+  apply_fleet_mcps
   if [[ "${PROFILE}" == "kagent" ]]; then
     install_llm
     install_kagent
+    log "Applying the demo fleet agents (the kagent side of the fleet)"
+    apply_fleet_agents
   fi
   summary
 }

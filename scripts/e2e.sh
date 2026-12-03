@@ -6,6 +6,9 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# Demo fleet: MCP servers and skills are checked by the core E2E; agents by the kagent profile.
+# shellcheck source=fleet.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fleet.sh"
 
 REG_BASE="http://${AR_SVC}.${AR_NS}.svc.cluster.local:${AR_HTTP_PORT}"
 GW_BASE="http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local"
@@ -369,6 +372,55 @@ step_open_route_after_policies() {
   expect_eq "POST /mcp without a token returns 200" 200 "${RESP_STATUS}"
 }
 
+# step_fleet_apply: make sure the fleet MCP servers exist on this cluster (counts come from
+# ConfigMap fleet-counts; random on the first run), and that every fleet HTTPRoute is accepted.
+step_fleet_apply() {
+  log "Step 11: demo fleet MCP servers (random 2-5 instances, counts persisted in the ConfigMap)"
+  apply_fleet_mcps
+  local i
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-fleet-${i} Accepted=True" route_condition_true "mcp-fleet-${i}" Accepted
+    poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-fleet-${i} ResolvedRefs=True" route_condition_true "mcp-fleet-${i}" ResolvedRefs
+    pass "HTTPRoute demo/mcp-fleet-${i}: Accepted=True and ResolvedRefs=True"
+  done
+}
+
+# step_fleet_register: register the fleet MCP entries and skills in the catalog through the secured
+# /v0 route (a fresh token), then read each entry back through the same route.
+step_fleet_register() {
+  log "Step 12: register ${FLEET_MCP} fleet MCP entries and ${FLEET_SKILLS} skills through the secured /v0 route"
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  local auth=(-H "Authorization: Bearer ${OIDC_TOKEN}")
+  local tmp i
+  tmp="$(mktemp -d)"
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    fleet_mcp_entry_yaml "${i}" > "${tmp}/mcp-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/mcp-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet MCP gateway-fetch-mcp-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet MCP gateway-fetch-mcp-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/mcpservers/gateway-fetch-mcp-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet MCP gateway-fetch-mcp-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  for ((i = 1; i <= FLEET_SKILLS; i++)); do
+    fleet_skill_yaml "${i}" > "${tmp}/skill-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/skill-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet skill fleet-skill-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet skill fleet-skill-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/skills/fleet-skill-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet skill fleet-skill-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  rm -rf "${tmp}"
+}
+
+# step_fleet_invoke: a full MCP session on every fleet route (initialize, tools/list, tools/call).
+step_fleet_invoke() {
+  log "Step 13: MCP session on each of the ${FLEET_MCP} fleet routes"
+  local i
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    mcp_session_checks "mcp-fleet-${i}: " "${GW_BASE}/mcp-fleet-${i}"
+  done
+}
+
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
 resolve_profile() {
   if [[ -n "${1:-}" ]]; then
@@ -394,7 +446,12 @@ main() {
   step_secure
   step_secure_ratelimit
   step_open_route_after_policies
+  step_fleet_apply
+  step_fleet_register
+  step_fleet_invoke
   if [[ "${profile}" == "kagent" ]]; then
+    # shellcheck source=../scripts/fleet.sh
+    source "${REPO_ROOT}/scripts/fleet.sh"
     # shellcheck source=../profiles/kagent/e2e.sh
     source "${REPO_ROOT}/profiles/kagent/e2e.sh"
     kagent_steps
