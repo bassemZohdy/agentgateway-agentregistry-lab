@@ -12,7 +12,7 @@ generated on your machine when the lab starts and stored only in the cluster (se
 
 ## Features
 
-Plan ~67% · 2026-12-03
+Plan ~69% · 2026-12-03
 
 - Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
 - Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
@@ -25,6 +25,7 @@ Plan ~67% · 2026-12-03
 - Teardown, `scripts/down.sh` (S · built · 2026-12-03)
 - Keycloak OIDC/JWT authn + role-based authz on MCP, `/mcp-secure` (M · built · 2026-12-03)
 - Gateway policies for LLM traffic on `/v1`: prompt guard and request limit (M · built · 2026-12-03)
+- Secured registry API route, `/v0` through the gateway (M · built · 2026-12-03)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -39,7 +40,9 @@ Plan ~67% · 2026-12-03
  ----------------------- HTTP ------>  | agentgateway-proxy       |           | agentregistry   |
    /mcp         (MCP, open)            |  HTTPRoute demo/mcp      |           |  :12121 REST    |
    /mcp-secure  (MCP, JWT, role, limit)|  HTTPRoute demo/mcp-secure          |  :31313 MCP     |
-   /v1          (chat+guard+limit)    |  HTTPRoute llm/ollama-v1 |           +-----------------+
+   /v0          (registry API, JWT,   |  HTTPRoute agentregistry/           +-----------------+
+                role, limit)          |    registry-v0 --> registry:12121
+   /v1          (chat+guard+limit)    |  HTTPRoute llm/ollama-v1 |
    /api         (Ollama native)        |  HTTPRoute llm/ollama-native
                                        +-----|--------|---------+
                                              |        |  JWKS (public keys, cached)
@@ -65,6 +68,26 @@ the E2E checks that the two match.
 `/mcp-secure` checks two things. The gateway verifies the token's signature against Keycloak's keys
 (JWKS), its issuer and its audience. Then a CEL rule requires the realm role `mcp-user`. The gateway
 does not call Keycloak per request; it only fetches the keys.
+
+## Registry API through the gateway (`/v0`)
+
+The registry's REST API (`:12121`) is also served through the gateway at `/v0`, behind the same policy
+pattern as `/mcp-secure` (`manifests/registry/registry-route.yaml`): `registry-v0-jwt` (Strict JWT,
+issuer + audience + JWKS), `registry-v0-authz` (CEL: realm role `mcp-user`), `registry-v0-ratelimit`
+(5 requests per second, burst 5). The HTTPRoute and the policies live in the `agentregistry` namespace
+and target the plain registry Service through an `AgentgatewayBackend` (static).
+
+Decisions:
+
+- **One lab principal.** The `/v0` route reuses the same client (`lab-agent`), audience (`lab-mcp`) and
+  role (`mcp-user`) as `/mcp-secure`. A separate per-route audience or role would need a Keycloak realm
+  change, and the realm is only imported on a fresh Keycloak pod. Revisit if routes need isolation.
+- **The direct in-cluster registry Service stays tokenless.** The registry chart has no auth support
+  (its OpenAPI defines no security scheme), and kagent plus the demo MCP server's `fetch` tool read
+  `/v0` directly. The gateway is the secured front door; in-cluster access is a deliberate exception.
+
+The E2E registers and discovers the catalog entry through this route (a token on every call), and
+proves the negative cases (`401` without a token, `403` for the roleless `lab-guest` token).
 
 ## Prerequisites
 
@@ -174,25 +197,32 @@ the profile explicitly: `scripts/e2e.sh core` on a kagent cluster runs only the 
 
 ## What the E2E proves
 
-Core (`scripts/e2e.sh`, 57 checks):
+Core (`scripts/e2e.sh`, 63 checks):
 
 1. Preflight: rollouts of agentgateway, the proxy, agentregistry, Keycloak and the demo MCP server (Keycloak
-   is applied idempotently first); the `HTTPRoute demo/mcp` has `Accepted=True` and `ResolvedRefs=True`.
-2. The registry answers `GET /v0/health`.
-3. `POST /v0/apply` registers the catalog entry; a second apply returns `unchanged`.
-4. `GET /v0/mcpservers/gateway-fetch-mcp` returns `streamable-http` and a URL, which the test uses.
-5. Through the discovered URL: MCP `initialize` (with `Mcp-Session-Id`), `notifications/initialized`,
-   `tools/list` (has `fetch`), and `tools/call fetch` on the registry's own `/v0/health`. The result
-   must contain `"status":"ok"`.
-6. Negative checks: unknown registry entry and unknown gateway path both return 404.
-7. Keycloak OIDC: the discovery document (`/realms/lab/.well-known/openid-configuration`) returns `200` and its
+   is applied idempotently first, the demo routes and the secured registry route after that); `HTTPRoute
+   demo/mcp` and `HTTPRoute agentregistry/registry-v0` are `Accepted=True` and `ResolvedRefs=True`.
+2. Keycloak OIDC: the discovery document (`/realms/lab/.well-known/openid-configuration`) returns `200` and its
    `issuer` equals the configured issuer. The client pod requests `client_credentials` tokens for `lab-agent` and
    `lab-guest` (secrets read from the Secret, sent on stdin, never printed). Decoded claims: `iss` is the issuer,
    `aud` includes `lab-mcp`, and `realm_access.roles` has `mcp-user` for `lab-agent` only.
+3. Registry API through the gateway: the three `AgentgatewayPolicy` objects (`registry-v0-jwt`,
+   `registry-v0-authz`, `registry-v0-ratelimit`) are `Accepted` and `Attached`. `GET /v0/health` through the
+   gateway returns `401` without a token, `403` with the roleless `lab-guest` token and `200` with the
+   `lab-agent` token.
+4. `POST /v0/apply` (through the gateway, with the token) registers the catalog entry; a second apply returns
+   `unchanged`.
+5. `GET /v0/mcpservers/gateway-fetch-mcp` (through the gateway, with the token) returns `streamable-http` and a
+   URL, which the test uses.
+6. Through the discovered URL: MCP `initialize` (with `Mcp-Session-Id`), `notifications/initialized`,
+   `tools/list` (has `fetch`), and `tools/call fetch` on the registry's own `/v0/health`. The result
+   must contain `"status":"ok"`.
+7. Negative checks: unknown registry entry (through the gateway, with the token) and unknown gateway path
+   both return 404.
 8. Secured route `/mcp-secure`: `HTTPRoute demo/mcp-secure` is `Accepted`/`ResolvedRefs`, and the three
    `AgentgatewayPolicy` objects (`mcp-secure-jwt`, `mcp-secure-authz`, `mcp-secure-ratelimit`) are `Accepted` and
    `Attached`. A `POST` with no token gets `401`, a malformed token gets `401`, and a valid `lab-guest` token gets
-   `403` (no `mcp-user` role). The `lab-agent` token runs the same MCP session as step 5 (initialize,
+   `403` (no `mcp-user` role). The `lab-agent` token runs the same MCP session as step 6 (initialize,
    `notifications/initialized`, `tools/list` with `fetch`, `tools/call fetch`).
 9. Rate limit: one in-cluster burst of 30 authenticated requests (`lab-agent` token). At least one is accepted (`200`) and at
    least one is rate limited. agentgateway reports a limited MCP request as a JSON-RPC error
@@ -200,7 +230,7 @@ Core (`scripts/e2e.sh`, 57 checks):
    until an authenticated request is accepted again, so later checks do not start in the limited state.
 10. The open route is unaffected: `POST /mcp` without a token still returns `200` after the policies apply.
 
-Kagent profile (`profiles/kagent/e2e.sh`, 22 more checks):
+Kagent profile (`profiles/kagent/e2e.sh`, 25 more checks):
 
 - f. The two `/v1` policies, `llm-v1-promptguard` and `llm-v1-ratelimit`, are `Accepted` and `Attached`. The
   E2E applies them too, so `e2e.sh kagent` also works on a cluster set up by 0.3.0.
@@ -213,7 +243,9 @@ Kagent profile (`profiles/kagent/e2e.sh`, 22 more checks):
 - c. `ModelConfig` is `Accepted`, the `RemoteMCPServer` has discovered `fetch`, and the agent is `Ready`.
 - d. The agent answers over kagent's A2A endpoint (`message/send`) with non-empty text. The wording is not asserted (small model).
 - e. The gateway access log shows requests on both `/v1/chat/completions` and `/api/chat`, proving the traffic crossed the gateway.
-- g. `GET /v0/runtimes` lists `kubernetes-default` of type `Kubernetes`, and the kagent `RemoteMCPServer` URL equals the registry URL.
+- g. `GET /v0/runtimes` lists `kubernetes-default` of type `Kubernetes` (both directly in-cluster without a
+  token, the kagent path, and through the secured gateway route with a fresh `lab-agent` token), and the
+  kagent `RemoteMCPServer` URL equals the registry URL.
 
 Every check prints `PASS:` or `FAIL:`. The first failure exits non-zero.
 
@@ -285,6 +317,7 @@ manifests/demo/                         demo namespace: MCP server, backend + op
 manifests/demo/mcp-secure.yaml          secured route /mcp-secure and its three AgentgatewayPolicy objects (JWT, role, rate limit)
 manifests/keycloak/keycloak.yaml        Keycloak namespace, Service and Deployment (dev mode, all profiles)
 manifests/keycloak/lab-realm.template.json  realm lab: clients lab-agent and lab-guest, role mcp-user (secrets rendered at run time)
+manifests/registry/registry-route.yaml  secured /v0 registry route (HTTPRoute + JWT, role and rate-limit policies, ns agentregistry)
 profiles/kagent/manifests/              Ollama, LLM routes, kagent ModelConfig/RemoteMCPServer/Agent
 profiles/kagent/manifests/llm-policies.yaml  prompt guard and request limit on the /v1 route (namespace llm)
 profiles/kagent/helm/kagent-values.yaml kagent chart overrides (demo agents and Grafana MCP disabled)
@@ -304,6 +337,10 @@ scripts/down.sh                         delete the cluster
   (a deliberate choice, see [Gateway policies on the LLM route `/v1`](#gateway-policies-on-the-llm-route-v1)).
   `/api` has no policy. Token budgets on `/v1`, per-tool authorization (CEL on `mcp.tool`), per-caller rate limits
   and global rate limiting are not built either (see `TODO.md`).
+- Authentication on the registry's in-cluster Service: `/v0` is secured at the gateway
+  ([Registry API through the gateway](#registry-api-through-the-gateway-v0)), but the direct in-cluster
+  Service path stays tokenless — the registry chart has no auth support, and kagent and the demo MCP
+  server's `fetch` tool use it.
 - Production Keycloak: the lab runs `start-dev` with the built-in H2 database and HTTP. Not for real users (see
   [Keycloak](#keycloak-oidc-for-mcp-secure)).
 - CI.
@@ -338,7 +375,8 @@ The API key of v0.4.0 (`mcp-secure-apikey`) is removed by the next `up.sh` or `e
   `Host: keycloak.keycloak.svc.cluster.local:8080` in that case.
 - **Realm `lab`.** Clients `lab-agent` and `lab-guest` are confidential with `client_credentials` (service
   accounts). The `lab-agent` service account has the realm role `mcp-user`; `lab-guest` has no role. Both tokens
-  carry the audience `lab-mcp` (an audience mapper). The role is in the `realm_access.roles` claim.
+  carry the audience `lab-mcp` (an audience mapper). The role is in the `realm_access.roles` claim. The same
+  tokens also serve the secured registry route `/v0` (one lab principal for both secured routes).
 - **Gateway policies** (`manifests/demo/mcp-secure.yaml`): `mcp-secure-jwt` validates signature (keys from the JWKS
   endpoint, cached 5 minutes), issuer and audience, `Strict`. `mcp-secure-authz` allows the request only when
   `jwt.realm_access.roles` contains `mcp-user` (CEL). `mcp-secure-ratelimit` is unchanged.

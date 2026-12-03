@@ -1,10 +1,9 @@
 # TODO
 
-- [ ] Token budgets on the LLM route `/v1` (`rateLimit.local[].tokens`) that stay re-runnable: a `Minutes` or `Hours`
-      window stays drained across E2E re-runs. Decide how the E2E resets or waits for the window first.
 - [ ] Auth for `/v1` (API key or JWT). Not built on purpose: the kagent profile calls `/api`, and the lab's clients are in
       the cluster. Revisit if `/v1` is exposed outside the cluster.
-- [ ] Put the registry API behind the gateway and Keycloak (today `/v0` is reached in-cluster without auth).
+- [ ] Token budgets on the LLM route `/v1` (`rateLimit.local[].tokens`) that stay re-runnable: a `Minutes` or `Hours`
+      window stays drained across E2E re-runs. Decide how the E2E resets or waits for the window first.
 - [ ] Keycloak with an external PostgreSQL, TLS and a production start (`start build` / `start --optimized`), instead of
       dev mode with H2 and HTTP.
 - [ ] Decide whether the open `/mcp` route should move behind the Keycloak JWT (the registry and kagent use it).

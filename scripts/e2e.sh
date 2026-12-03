@@ -9,6 +9,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 REG_BASE="http://${AR_SVC}.${AR_NS}.svc.cluster.local:${AR_HTTP_PORT}"
 GW_BASE="http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local"
+GW_REG_BASE="${GW_BASE}/v0"      # the registry API through the gateway (secured registry-v0 route)
+REG_ROUTE_NS="${AR_NS}"          # the registry route and its policies live in the agentregistry namespace
 MCP_PROTOCOL_VERSION="2025-06-18"
 CHECKS=0
 MCP_URL=""
@@ -82,14 +84,21 @@ json_of() {
   fi
 }
 
-# http_get <url>: GET from inside the cluster into RESP_* variables.
+# http_get <url> [curl args...]: GET from inside the cluster into RESP_* variables.
+# Extra curl arguments (for example an Authorization header) are passed through.
 http_get() {
-  split_response "$(in_cluster "$1" < /dev/null)"
+  local url="$1"
+  shift
+  local extra=("$@")
+  split_response "$(in_cluster ${extra[@]+"${extra[@]}"} "$url" < /dev/null)"
 }
 
-# http_post_yaml <url> <file>: POST a YAML file from inside the cluster into RESP_* variables.
+# http_post_yaml <url> <file> [curl args...]: POST a YAML file from inside the cluster into RESP_* variables.
 http_post_yaml() {
-  split_response "$(in_cluster -X POST -H 'Content-Type: application/yaml' --data-binary @- "$1" < "$2")"
+  local url="$1" file="$2"
+  shift 2
+  local extra=("$@")
+  split_response "$(in_cluster ${extra[@]+"${extra[@]}"} -X POST -H 'Content-Type: application/yaml' --data-binary @- "$url" < "$file")"
 }
 
 # mcp_post <url> <json> [curl header args...]: POST one JSON-RPC message with the current session, into RESP_*.
@@ -111,9 +120,10 @@ mcp_initialize_body() {
   printf '%s' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"'"${MCP_PROTOCOL_VERSION}"'","capabilities":{},"clientInfo":{"name":"agw-registry-e2e","version":"0.1.0"}}}'
 }
 
-# route_condition_true <route> <type>: succeed when the HTTPRoute parent has the condition with status True.
+# route_condition_true <route> <type> [namespace]: succeed when the HTTPRoute parent has the condition with
+# status True. The namespace defaults to the demo namespace (the MCP routes).
 route_condition_true() {
-  kc -n "${DEMO_NS}" get httproute "$1" -o json \
+  kc -n "${3:-${DEMO_NS}}" get httproute "$1" -o json \
     | jq -e --arg t "$2" '[.status.parents[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
@@ -124,8 +134,8 @@ policy_condition_true() {
     | jq -e --arg t "$2" '[.status.ancestors[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
-# step_preflight: rollouts, Keycloak (idempotent apply), demo workload (open and secured routes, policies), and route
-# acceptance.
+# step_preflight: rollouts, Keycloak (idempotent apply), demo workload (open and secured routes, policies),
+# the secured registry route, and route acceptance.
 step_preflight() {
   log "Step 1: preflight"
   rollout_ok "${AGW_NS}" "${AGW_CONTROLLER_DEPLOY}"
@@ -135,39 +145,54 @@ step_preflight() {
   rollout_ok "${KEYCLOAK_NS}" "${KEYCLOAK_DEPLOY}" "${KEYCLOAK_ROLLOUT_TIMEOUT}"
   pass "Keycloak deployment ${KEYCLOAK_NS}/${KEYCLOAK_DEPLOY} is ready"
   apply_demo
+  apply_registry_route
   rollout_ok "${DEMO_NS}" "${DEMO_MCP_DEPLOY}"
   ensure_client
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp Accepted=True" route_condition_true mcp Accepted
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp ResolvedRefs=True" route_condition_true mcp ResolvedRefs
   pass "HTTPRoute demo/mcp: Accepted=True and ResolvedRefs=True"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute registry-v0 Accepted=True" route_condition_true registry-v0 Accepted "${REG_ROUTE_NS}"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute registry-v0 ResolvedRefs=True" route_condition_true registry-v0 ResolvedRefs "${REG_ROUTE_NS}"
+  pass "HTTPRoute ${REG_ROUTE_NS}/registry-v0: Accepted=True and ResolvedRefs=True"
 }
 
-# step_registry_health: the registry health endpoint answers 200.
-step_registry_health() {
-  log "Step 2: registry health"
-  http_get "${REG_BASE}/v0/health"
-  expect_eq "GET /v0/health status" 200 "${RESP_STATUS}"
+# step_registry: the secured /v0 registry route through the gateway. The three policies are accepted and
+# attached; a request without a token gets 401, a valid token without the mcp-user role gets 403, and the
+# agent's token gets a 200 from the registry health endpoint through the gateway.
+step_registry() {
+  log "Step 3: registry API through the gateway (secured /v0 route, JWT, role and rate-limit policies)"
+  local policy
+  for policy in registry-v0-jwt registry-v0-authz registry-v0-ratelimit; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${REG_ROUTE_NS}/${policy} Accepted=True" policy_condition_true "${policy}" Accepted "${REG_ROUTE_NS}"
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${REG_ROUTE_NS}/${policy} Attached=True" policy_condition_true "${policy}" Attached "${REG_ROUTE_NS}"
+    pass "AgentgatewayPolicy ${REG_ROUTE_NS}/${policy}: Accepted=True and Attached=True"
+  done
+  http_get "${GW_REG_BASE}/health"
+  expect_eq "GET /v0/health through the gateway without a token returns 401" 401 "${RESP_STATUS}"
+  http_get "${GW_REG_BASE}/health" -H "Authorization: Bearer ${GUEST_TOKEN}"
+  expect_eq "GET /v0/health through the gateway with lab-guest (no role) returns 403" 403 "${RESP_STATUS}"
+  http_get "${GW_REG_BASE}/health" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "GET /v0/health through the gateway with lab-agent returns 200" 200 "${RESP_STATUS}"
 }
 
-# step_register: apply the MCP catalog entry twice; both must succeed.
+# step_register: apply the MCP catalog entry through the secured gateway route; both applies must succeed.
+# The registry entry URL itself is unchanged (the gateway /mcp route); only the apply call is authenticated.
 step_register() {
-  log "Step 3: register catalog entry (POST /v0/apply)"
-  local file="${REPO_ROOT}/manifests/demo/registry-entry.yaml"
-  http_post_yaml "${REG_BASE}/v0/apply" "${file}"
-  if [[ "${RESP_STATUS}" == "401" || "${RESP_STATUS}" == "403" ]]; then
-    fail "POST /v0/apply returned ${RESP_STATUS}: auth is required; see https://aregistry.ai/docs/reference/helm.md"
-  fi
+  log "Step 4: register catalog entry (POST /v0/apply through the gateway)"
+  local file="${REPO_ROOT}/manifests/demo/registry-entry.yaml" auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_post_yaml "${GW_REG_BASE}/apply" "${file}" ${auth[@]+"${auth[@]}"}
   expect_eq "first POST /v0/apply status" 200 "${RESP_STATUS}"
   expect_apply_ok "first apply result" "${RESP_BODY}"
-  http_post_yaml "${REG_BASE}/v0/apply" "${file}"
+  http_post_yaml "${GW_REG_BASE}/apply" "${file}" ${auth[@]+"${auth[@]}"}
   expect_eq "second POST /v0/apply status (idempotent)" 200 "${RESP_STATUS}"
   expect_apply_ok "second apply result is unchanged" "${RESP_BODY}" unchanged
 }
 
-# step_discover: read the MCP server back from the registry and set MCP_URL from it.
+# step_discover: read the MCP server back from the registry through the gateway and set MCP_URL from it.
 step_discover() {
-  log "Step 4: discover the MCP server from the registry"
-  http_get "${REG_BASE}/v0/mcpservers/gateway-fetch-mcp"
+  log "Step 5: discover the MCP server from the registry"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_get "${GW_REG_BASE}/mcpservers/gateway-fetch-mcp" ${auth[@]+"${auth[@]}"}
   expect_eq "GET /v0/mcpservers/gateway-fetch-mcp status" 200 "${RESP_STATUS}"
   expect_eq "registry remote.type" "streamable-http" "$(jq -r '.spec.remote.type' <<<"${RESP_BODY}")"
   MCP_URL="$(jq -r '.spec.remote.url' <<<"${RESP_BODY}")"
@@ -210,14 +235,15 @@ mcp_session_checks() {
 
 # step_invoke: MCP handshake, tool discovery and a tool call on the open /mcp route.
 step_invoke() {
-  log "Step 5: invoke the MCP server through the gateway"
+  log "Step 6: invoke the MCP server through the gateway"
   mcp_session_checks "" "${MCP_URL}"
 }
 
-# step_negative: unknown registry entry and unknown gateway path both return 404.
+# step_negative: unknown registry entry (through the gateway) and unknown gateway path both return 404.
 step_negative() {
-  log "Step 6: negative checks"
-  http_get "${REG_BASE}/v0/mcpservers/does-not-exist"
+  log "Step 7: negative checks"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_get "${GW_REG_BASE}/mcpservers/does-not-exist" ${auth[@]+"${auth[@]}"}
   expect_eq "unknown registry entry returns 404" 404 "${RESP_STATUS}"
   http_get "${GW_BASE}/not-mcp"
   expect_eq "unknown gateway path returns 404" 404 "${RESP_STATUS}"
@@ -261,7 +287,7 @@ check_token_claims() {
 # step_oidc: Keycloak's OIDC discovery document names the configured issuer, and both clients get tokens with the
 # expected claims: lab-agent has the mcp-user role, lab-guest does not.
 step_oidc() {
-  log "Step 7: Keycloak OIDC (discovery and client_credentials tokens)"
+  log "Step 2: Keycloak OIDC (discovery and client_credentials tokens)"
   http_get "${KEYCLOAK_ISSUER}/.well-known/openid-configuration"
   expect_eq "OIDC discovery returns 200" 200 "${RESP_STATUS}"
   expect_eq "OIDC discovery issuer equals the configured issuer" "${KEYCLOAK_ISSUER}" \
@@ -359,12 +385,12 @@ main() {
   profile="$(resolve_profile "${1:-}")"
   log "E2E profile: ${profile}"
   step_preflight
-  step_registry_health
+  step_oidc
+  step_registry
   step_register
   step_discover
   step_invoke
   step_negative
-  step_oidc
   step_secure
   step_secure_ratelimit
   step_open_route_after_policies

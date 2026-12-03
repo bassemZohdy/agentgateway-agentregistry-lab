@@ -62,6 +62,8 @@ install_agentregistry() {
     || die "agentregistry install failed"
   rollout_ok "${AR_NS}" "${AR_DEPLOY}"
   rollout_ok "${AR_NS}" "${AR_PG_DEPLOY}"
+  log "Applying the secured /v0 registry route through the gateway"
+  apply_registry_route
 }
 
 # install_keycloak: deploy Keycloak in dev mode (realm imported at start), the OIDC issuer for /mcp-secure.

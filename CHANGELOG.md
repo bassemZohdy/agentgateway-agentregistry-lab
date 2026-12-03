@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-03
+
+### Added
+- Secured registry API route through the gateway (`manifests/registry/registry-route.yaml`): `HTTPRoute
+  registry-v0` (path prefix `/v0`, namespace `agentregistry`) to the plain registry Service via an
+  `AgentgatewayBackend` (static), plus three `AgentgatewayPolicy` objects reusing the `/mcp-secure`
+  pattern: `registry-v0-jwt` (Strict JWT, issuer + audience `lab-mcp` + remote JWKS), `registry-v0-authz`
+  (CEL: realm role `mcp-user`) and `registry-v0-ratelimit` (5 requests per second, burst 5).
+- The route reuses the same Keycloak client (`lab-agent`), audience (`lab-mcp`) and role (`mcp-user`) as
+  `/mcp-secure` — one lab principal for both secured routes (no realm change needed).
+- `apply_registry_route` in `scripts/lib.sh`, called by `up.sh` (after the registry installs) and by
+  `e2e.sh`, so `e2e.sh` also works on a cluster brought up by 0.5.0.
+- E2E checks: registry route and policy acceptance, `401` without a token, `403` with the roleless
+  `lab-guest` token, and `200` for `lab-agent` on `GET /v0/health` through the gateway. Catalog
+  registration (`POST /v0/apply`) and discovery now run through the gateway with the token. Core E2E
+  runs 63 checks (was 57).
+
+### Changed
+- `scripts/e2e.sh` requests the Keycloak tokens before the registry checks (the registry API is now
+  authenticated), and `http_get`/`http_post_yaml` take extra curl arguments (for the Authorization
+  header). `route_condition_true` takes an optional namespace (like `policy_condition_true`).
+- Kagent E2E step g proves both paths: the direct in-cluster `GET /v0/runtimes` without a token (the
+  kagent path, unchanged) and the same call through the secured gateway route with a fresh token.
+  The kagent profile runs 88 checks (was 79).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

@@ -227,6 +227,13 @@ apply_llm_policies() {
   apply_manifest profiles/kagent/manifests/llm-policies.yaml
 }
 
+# apply_registry_route: idempotently apply the secured /v0 registry route through the gateway (HTTPRoute
+# registry-v0 in the agentregistry namespace, with JWT, role and rate-limit policies). Called by up.sh and
+# e2e.sh, so e2e.sh also works on a cluster brought up by an earlier version of up.sh.
+apply_registry_route() {
+  apply_manifest manifests/registry/registry-route.yaml
+}
+
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }
 
 # parse_profile <name>: print the profile name when valid (core or kagent); default core.

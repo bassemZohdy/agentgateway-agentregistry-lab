@@ -144,12 +144,20 @@ step_kagent_gateway_evidence() {
 }
 
 # step_kagent_registry: the registry lists the kubernetes-default runtime, and its MCP URL matches the kagent RemoteMCPServer.
+# The direct in-cluster call proves kagent's unauthenticated /v0 path still works (the registry chart has no auth
+# support, so in-cluster access stays open on purpose); the authenticated call through the gateway proves the
+# secured registry-v0 route serves the same API.
 step_kagent_registry() {
   log "Kagent step g: registry runtime and URL consistency"
   split_response "$(in_cluster "${REG_BASE}/v0/runtimes" < /dev/null)"
-  expect_eq "runtimes list status" 200 "${RESP_STATUS}"
+  expect_eq "direct in-cluster /v0/runtimes without a token (the kagent path) returns 200" 200 "${RESP_STATUS}"
   expect_eq "kubernetes-default runtime is listed with type Kubernetes" "Kubernetes" \
     "$(jq -r '.items[]? | select(.metadata.name == "kubernetes-default") | .spec.type' <<<"${RESP_BODY}")"
+  # A fresh token: the one from step 2 may be near expiry on a slow run.
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  local auth=(-H "Authorization: Bearer ${OIDC_TOKEN}")
+  split_response "$(in_cluster ${auth[@]+"${auth[@]}"} "${GW_REG_BASE}/runtimes" < /dev/null)"
+  expect_eq "GET /v0/runtimes through the gateway with lab-agent returns 200" 200 "${RESP_STATUS}"
   expect_eq "kagent RemoteMCPServer URL equals the registry entry URL" "${MCP_URL}" \
     "$(kc -n "${KAGENT_NS}" get remotemcpserver "${KAGENT_MCP_SERVER}" -o jsonpath='{.spec.url}')"
 }
