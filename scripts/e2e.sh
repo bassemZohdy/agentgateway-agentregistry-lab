@@ -14,7 +14,11 @@ CHECKS=0
 MCP_URL=""
 MCP_SESSION=""
 SECURE_URL=""
-SECURE_KEY=""   # read from the Secret at run time; never printed
+KC_TOKEN_URL="${KEYCLOAK_ISSUER}/protocol/openid-connect/token"
+OIDC_TOKEN=""     # set by fetch_token; tokens are never printed
+AGENT_TOKEN=""    # lab-agent: has the mcp-user role
+GUEST_TOKEN=""    # lab-guest: valid token without the mcp-user role
+SECURE_TOKEN=""   # the bearer token for /mcp-secure in the rate-limit burst
 RESP_STATUS=""
 RESP_HEADERS=""
 RESP_BODY=""
@@ -120,12 +124,16 @@ policy_condition_true() {
     | jq -e --arg t "$2" '[.status.ancestors[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
-# step_preflight: rollouts, demo workload (open and secured routes, policies), and route acceptance.
+# step_preflight: rollouts, Keycloak (idempotent apply), demo workload (open and secured routes, policies), and route
+# acceptance.
 step_preflight() {
   log "Step 1: preflight"
   rollout_ok "${AGW_NS}" "${AGW_CONTROLLER_DEPLOY}"
   rollout_ok "${AGW_NS}" "${AGW_PROXY_DEPLOY}"
   rollout_ok "${AR_NS}" "${AR_DEPLOY}"
+  apply_keycloak
+  rollout_ok "${KEYCLOAK_NS}" "${KEYCLOAK_DEPLOY}" "${KEYCLOAK_ROLLOUT_TIMEOUT}"
+  pass "Keycloak deployment ${KEYCLOAK_NS}/${KEYCLOAK_DEPLOY} is ready"
   apply_demo
   rollout_ok "${DEMO_NS}" "${DEMO_MCP_DEPLOY}"
   ensure_client
@@ -215,43 +223,97 @@ step_negative() {
   expect_eq "unknown gateway path returns 404" 404 "${RESP_STATUS}"
 }
 
+# jwt_claims <token>: print the claims (payload) of a JWT as JSON. The header and the signature are not printed.
+jwt_claims() {
+  local payload="${1#*.}"
+  payload="${payload%%.*}"
+  payload="${payload//-/+}"
+  payload="${payload//_//}"
+  while (( ${#payload} % 4 != 0 )); do payload+="="; done
+  printf '%s' "${payload}" | base64 -d
+}
+
+# fetch_token <client> <secret key>: client_credentials grant from Keycloak, requested from the in-cluster client pod.
+# The client secret is read from the Secret and sent on stdin, never printed. Sets OIDC_TOKEN.
+fetch_token() {
+  local client="$1" key="$2" secret body
+  secret="$(keycloak_client_secret "${key}")"
+  [[ -n "${secret}" ]] || fail "client secret ${key} is empty in Secret ${KEYCLOAK_CLIENTS_SECRET}"
+  body="grant_type=client_credentials&client_id=${client}&client_secret=${secret}"
+  split_response "$(printf '%s' "${body}" | in_cluster -X POST \
+    -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- "${KC_TOKEN_URL}")"
+  expect_eq "token request for ${client} returns 200" 200 "${RESP_STATUS}"
+  OIDC_TOKEN="$(jq -r '.access_token // empty' <<<"${RESP_BODY}")"
+  expect_nonempty "access token issued for ${client}" "${OIDC_TOKEN}"
+}
+
+# check_token_claims <client> <token> <has mcp-user role: true|false>: issuer, audience and role claims of a token.
+check_token_claims() {
+  local client="$1" claims
+  claims="$(jwt_claims "$2")"
+  expect_eq "${client} token iss is the Keycloak issuer" "${KEYCLOAK_ISSUER}" "$(jq -r '.iss' <<<"${claims}")"
+  expect_eq "${client} token aud includes ${MCP_AUDIENCE}" true \
+    "$(jq -r --arg a "${MCP_AUDIENCE}" '(.aud | if type == "array" then . else [.] end) | index($a) != null' <<<"${claims}")"
+  expect_eq "${client} token has realm role ${MCP_ROLE} (expected $3)" "$3" \
+    "$(jq -r --arg r "${MCP_ROLE}" '(.realm_access.roles // []) | index($r) != null' <<<"${claims}")"
+}
+
+# step_oidc: Keycloak's OIDC discovery document names the configured issuer, and both clients get tokens with the
+# expected claims: lab-agent has the mcp-user role, lab-guest does not.
+step_oidc() {
+  log "Step 7: Keycloak OIDC (discovery and client_credentials tokens)"
+  http_get "${KEYCLOAK_ISSUER}/.well-known/openid-configuration"
+  expect_eq "OIDC discovery returns 200" 200 "${RESP_STATUS}"
+  expect_eq "OIDC discovery issuer equals the configured issuer" "${KEYCLOAK_ISSUER}" \
+    "$(jq -r '.issuer' <<<"${RESP_BODY}")"
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  AGENT_TOKEN="${OIDC_TOKEN}"
+  check_token_claims "${LAB_AGENT_CLIENT}" "${AGENT_TOKEN}" true
+  fetch_token "${LAB_GUEST_CLIENT}" lab-guest-secret
+  GUEST_TOKEN="${OIDC_TOKEN}"
+  check_token_claims "${LAB_GUEST_CLIENT}" "${GUEST_TOKEN}" false
+}
+
 # secure_initialize_ok: succeed when an authenticated initialize is accepted (used to wait for the bucket to refill).
 secure_initialize_ok() {
-  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer ${SECURE_KEY}"
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer ${SECURE_TOKEN}"
   [[ "${RESP_STATUS}" == "200" && "${RESP_BODY}" != *"rate limit exceeded"* ]]
 }
 
-# step_secure: the API-key policy and the rate-limit policy are accepted and attached, /mcp-secure rejects
-# missing or wrong keys with 401, and a valid key runs the full MCP session.
+# step_secure: the JWT, role and rate-limit policies are accepted and attached. /mcp-secure rejects a missing or
+# malformed token with 401 and a valid token without the mcp-user role with 403. The agent's token runs the full
+# MCP session.
 step_secure() {
-  log "Step 7: secured route /mcp-secure (API key and rate limit policies)"
+  log "Step 8: secured route /mcp-secure (JWT, role and rate limit policies)"
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-secure Accepted=True" route_condition_true mcp-secure Accepted
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-secure ResolvedRefs=True" route_condition_true mcp-secure ResolvedRefs
   pass "HTTPRoute demo/mcp-secure: Accepted=True and ResolvedRefs=True"
   local policy
-  for policy in mcp-secure-apikey mcp-secure-ratelimit; do
+  for policy in mcp-secure-jwt mcp-secure-authz mcp-secure-ratelimit; do
     poll "${ROUTE_POLL_TIMEOUT}" "policy ${policy} Accepted=True" policy_condition_true "${policy}" Accepted
     poll "${ROUTE_POLL_TIMEOUT}" "policy ${policy} Attached=True" policy_condition_true "${policy}" Attached
     pass "AgentgatewayPolicy demo/${policy}: Accepted=True and Attached=True"
   done
 
   SECURE_URL="${GW_BASE}/mcp-secure"
-  SECURE_KEY="$(mcp_secure_key)"
-  expect_nonempty "API key read back from Secret ${MCP_SECURE_SECRET} (value not printed)" "${SECURE_KEY}"
-
   MCP_SESSION=""
   mcp_post "${SECURE_URL}" "$(mcp_initialize_body)"
-  expect_eq "POST /mcp-secure without a key returns 401" 401 "${RESP_STATUS}"
-  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer not-the-key"
-  expect_eq "POST /mcp-secure with a wrong key returns 401" 401 "${RESP_STATUS}"
+  expect_eq "POST /mcp-secure without a token returns 401" 401 "${RESP_STATUS}"
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer not-a-jwt"
+  expect_eq "POST /mcp-secure with a malformed token returns 401" 401 "${RESP_STATUS}"
+  mcp_post "${SECURE_URL}" "$(mcp_initialize_body)" -H "Authorization: Bearer ${GUEST_TOKEN}"
+  expect_eq "POST /mcp-secure with a valid token without mcp-user returns 403" 403 "${RESP_STATUS}"
 
-  mcp_session_checks "mcp-secure: " "${SECURE_URL}" -H "Authorization: Bearer ${SECURE_KEY}"
+  mcp_session_checks "mcp-secure: " "${SECURE_URL}" -H "Authorization: Bearer ${AGENT_TOKEN}"
 }
 
 # step_secure_ratelimit: one in-cluster burst of authenticated requests must hit the limit (HTTP 429, or the
 # MCP JSON-RPC "rate limit exceeded" error, which agentgateway returns with HTTP 200), then the bucket refills.
 step_secure_ratelimit() {
-  log "Step 8: rate limit on /mcp-secure (burst of ${E2E_RATE_BURST_REQUESTS} authenticated requests)"
+  log "Step 9: rate limit on /mcp-secure (burst of ${E2E_RATE_BURST_REQUESTS} authenticated requests)"
+  # A fresh token: the access token from step 7 may be close to expiry on a slow run.
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  SECURE_TOKEN="${OIDC_TOKEN}"
   local script='key="$1"; body="$2"; url="$3"; n="$4"; i=0
 while [ "$i" -lt "$n" ]; do
   i=$((i + 1))
@@ -262,7 +324,7 @@ while [ "$i" -lt "$n" ]; do
   if [ "$code" = 429 ] || printf "%s" "$out" | grep -q "rate limit exceeded"; then echo "$code limited"; else echo "$code ok"; fi
 done'
   local results ok_count limited_count
-  results="$(kc -n "${DEMO_NS}" exec -i "${E2E_CLIENT_POD}" -- sh -c "${script}" sh "${SECURE_KEY}" \
+  results="$(kc -n "${DEMO_NS}" exec -i "${E2E_CLIENT_POD}" -- sh -c "${script}" sh "${SECURE_TOKEN}" \
     "$(mcp_initialize_body)" "${SECURE_URL}" "${E2E_RATE_BURST_REQUESTS}")"
   ok_count="$(grep -c '^200 ok$' <<<"${results}" || true)"
   limited_count="$(grep -c ' limited$' <<<"${results}" || true)"
@@ -273,12 +335,12 @@ done'
   pass "rate limit bucket accepting requests again (authenticated initialize returned 200)"
 }
 
-# step_open_route_after_policies: the open /mcp route still works without a key once the secured policies exist.
+# step_open_route_after_policies: the open /mcp route still works without a token once the secured policies exist.
 step_open_route_after_policies() {
-  log "Step 9: open route /mcp still needs no key after the policies are applied"
+  log "Step 10: open route /mcp still needs no token after the policies are applied"
   MCP_SESSION=""
   mcp_post "${MCP_URL}" "$(mcp_initialize_body)"
-  expect_eq "POST /mcp without a key returns 200" 200 "${RESP_STATUS}"
+  expect_eq "POST /mcp without a token returns 200" 200 "${RESP_STATUS}"
 }
 
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
@@ -302,6 +364,7 @@ main() {
   step_discover
   step_invoke
   step_negative
+  step_oidc
   step_secure
   step_secure_ratelimit
   step_open_route_after_policies

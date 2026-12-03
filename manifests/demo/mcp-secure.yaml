@@ -1,9 +1,11 @@
-# Secured MCP route: the same demo MCP server as /mcp, behind an API key and a local rate limit.
-# The API key Secret (mcp-secure-apikey, key "api-key") is NOT in this file: scripts/lib.sh
-# (ensure_mcp_secure_key) creates it at run time with a random value, once.
+# Secured MCP route: the same demo MCP server as /mcp, behind Keycloak JWT authentication, a role check and a
+# local rate limit. @KEYCLOAK_ISSUER@, @KEYCLOAK_JWKS_URL@, @MCP_AUDIENCE@ and @MCP_ROLE@ are rendered from
+# scripts/lib.sh. The realm, clients and roles are in manifests/keycloak/ (no secret is in this file).
 # Sources:
-#   https://agentgateway.dev/docs/kubernetes/latest/documentation/security/extauth/apikey.md
+#   https://agentgateway.dev/docs/kubernetes/latest/reference/api-kubespec/policies.md (jwtAuthentication, authorization)
+#   https://agentgateway.dev/docs/kubernetes/latest/reference/cel/yaml-and-examples.md (CEL in YAML, authorization)
 #   https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/rate-limit.md
+#   kubectl explain agentgatewaypolicy.spec.traffic.{jwtAuthentication,authorization} on agentgateway 1.8.1
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -23,11 +25,12 @@ spec:
           group: agentgateway.dev
           kind: AgentgatewayBackend
 ---
-# Client sends "Authorization: Bearer <key>". Strict: a missing or wrong key gets 401.
+# Authentication: "Authorization: Bearer <JWT>". Strict: a missing, malformed or untrusted token gets 401.
+# The token must be signed by the lab realm (keys from its JWKS endpoint) and issued for the MCP audience.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy
 metadata:
-  name: mcp-secure-apikey
+  name: mcp-secure-jwt
   namespace: demo
 spec:
   targetRefs:
@@ -35,10 +38,35 @@ spec:
       kind: HTTPRoute
       name: mcp-secure
   traffic:
-    apiKeyAuthentication:
+    jwtAuthentication:
       mode: Strict
-      secretRef:
-        name: mcp-secure-apikey
+      providers:
+        - issuer: @KEYCLOAK_ISSUER@
+          audiences:
+            - @MCP_AUDIENCE@
+          jwks:
+            remote:
+              url: @KEYCLOAK_JWKS_URL@
+              cacheDuration: 5m
+---
+# Authorization: only a valid token whose realm roles include mcp-user may reach /mcp-secure.
+# A valid token without the role (the lab-guest client) gets 403. The claim is realm_access.roles in Keycloak tokens.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-secure-authz
+  namespace: demo
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: mcp-secure
+  traffic:
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - 'jwt.realm_access.roles.exists(r, r == "@MCP_ROLE@")'
 ---
 # Local (per proxy) rate limit: 5 requests per second, bucket of 5 + 5 burst.
 apiVersion: agentgateway.dev/v1alpha1

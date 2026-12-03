@@ -1,0 +1,105 @@
+# Keycloak (OIDC provider) in namespace keycloak, dev mode with the built-in H2 database: lab and evaluation only.
+# @KEYCLOAK_IMAGE@ is rendered from scripts/lib.sh. The admin password (secret keycloak-admin) and the realm with
+# its client secrets (secret keycloak-realm-import) are created at run time by scripts/lib.sh, not committed.
+# The realm is imported at start from /opt/keycloak/data/import (--import-realm). Data is in an emptyDir, so a new
+# pod starts from an empty database and imports the realm again.
+# Sources:
+#   https://www.keycloak.org/server/containers (start-dev, KC_BOOTSTRAP_ADMIN_*, KC_HEALTH_ENABLED, health on port 9000,
+#   realm import from data/import with --import-realm)
+#   https://www.keycloak.org/getting-started/getting-started-kube
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: keycloak
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  namespace: keycloak
+  labels:
+    app: keycloak
+spec:
+  selector:
+    app: keycloak
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  namespace: keycloak
+  labels:
+    app: keycloak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      containers:
+        - name: keycloak
+          image: @KEYCLOAK_IMAGE@
+          imagePullPolicy: IfNotPresent
+          args: ["start-dev", "--import-realm"]
+          env:
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: admin
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-admin
+                  key: admin-password
+            # Health endpoints on the management port 9000 (used by the probes below).
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            # The issuer follows the Host header, so the in-cluster name and localhost port-forwards both work.
+            - name: KC_HOSTNAME_STRICT
+              value: "false"
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 9000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 9000
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /opt/keycloak/data
+            - name: realm-import
+              mountPath: /opt/keycloak/data/import
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: realm-import
+          secret:
+            secretName: keycloak-realm-import

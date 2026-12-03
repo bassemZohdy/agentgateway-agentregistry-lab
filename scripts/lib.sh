@@ -39,10 +39,31 @@ DEMO_NS="demo"
 DEMO_MCP_DEPLOY="mcp-website-fetcher"
 E2E_CLIENT_POD="e2e-client"
 CURL_IMAGE="curlimages/curl:8.18.0@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17"
-# Secured route /mcp-secure (manifests/demo/mcp-secure.yaml). The API key lives only in this Secret, which
-# ensure_mcp_secure_key creates at run time; nothing secret is committed.
-MCP_SECURE_SECRET="mcp-secure-apikey"
-MCP_SECURE_SECRET_KEY="api-key"
+# Secured route /mcp-secure (manifests/demo/mcp-secure.yaml): Keycloak JWT, role check and rate limit.
+MCP_AUDIENCE="lab-mcp"            # token audience the gateway requires (Keycloak audience mapper)
+MCP_ROLE="mcp-user"               # realm role a caller needs for /mcp-secure
+# Objects of the retired API-key design (v0.4.0). apply_demo deletes them, so an upgraded cluster does not keep them.
+LEGACY_MCP_SECURE_SECRET="mcp-secure-apikey"
+LEGACY_MCP_SECURE_POLICY="mcp-secure-apikey"
+
+# --- Keycloak (OIDC provider for /mcp-secure; dev mode, see README) ---------
+# Keycloak 26.8.2 is the newest 26.x tag on quay.io, pinned by its index digest (docker buildx imagetools inspect).
+KEYCLOAK_IMAGE="quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3"
+KEYCLOAK_NS="keycloak"
+KEYCLOAK_DEPLOY="keycloak"
+KEYCLOAK_SVC="keycloak"
+KEYCLOAK_PORT="8080"
+KEYCLOAK_REALM="lab"
+# The issuer is the in-cluster URL. KC_HOSTNAME_STRICT=false makes Keycloak take the issuer from the Host header,
+# so tokens requested inside the cluster carry exactly this value (checked by e2e.sh).
+KEYCLOAK_ISSUER="http://${KEYCLOAK_SVC}.${KEYCLOAK_NS}.svc.cluster.local:${KEYCLOAK_PORT}/realms/${KEYCLOAK_REALM}"
+KEYCLOAK_JWKS_URL="${KEYCLOAK_ISSUER}/protocol/openid-connect/certs"
+KEYCLOAK_ADMIN_SECRET="keycloak-admin"           # key admin-password (generated once)
+KEYCLOAK_CLIENTS_SECRET="keycloak-lab-clients"   # keys lab-agent-secret, lab-guest-secret (generated once)
+KEYCLOAK_REALM_SECRET="keycloak-realm-import"    # key lab-realm.json: the rendered realm, which holds the client secrets
+LAB_AGENT_CLIENT="lab-agent"                     # client_credentials client with the mcp-user role
+LAB_GUEST_CLIENT="lab-guest"                     # client_credentials client WITHOUT the mcp-user role
+KEYCLOAK_ROLLOUT_TIMEOUT="600s"
 
 # --- kagent profile (Ollama + kagent; no API keys) ---------------------------
 # Ollama image pinned by tag and digest (docker buildx imagetools inspect ollama/ollama:0.40.19).
@@ -97,7 +118,14 @@ render() {
       -e "s|@OLLAMA_IMAGE@|${OLLAMA_IMAGE}|g" \
       -e "s|@LLM_MODEL@|${LLM_MODEL}|g" \
       -e "s|@LLM_GUARD_TRIGGER@|${LLM_GUARD_TRIGGER}|g" \
-      -e "s|@LLM_GUARD_MESSAGE@|${LLM_GUARD_MESSAGE}|g" "$1"
+      -e "s|@LLM_GUARD_MESSAGE@|${LLM_GUARD_MESSAGE}|g" \
+      -e "s|@KEYCLOAK_IMAGE@|${KEYCLOAK_IMAGE}|g" \
+      -e "s|@KEYCLOAK_ISSUER@|${KEYCLOAK_ISSUER}|g" \
+      -e "s|@KEYCLOAK_JWKS_URL@|${KEYCLOAK_JWKS_URL}|g" \
+      -e "s|@MCP_AUDIENCE@|${MCP_AUDIENCE}|g" \
+      -e "s|@MCP_ROLE@|${MCP_ROLE}|g" \
+      -e "s|@LAB_AGENT_CLIENT@|${LAB_AGENT_CLIENT}|g" \
+      -e "s|@LAB_GUEST_CLIENT@|${LAB_GUEST_CLIENT}|g" "$1"
 }
 
 # apply_manifest <file>: render and server-side apply one manifest file.
@@ -121,43 +149,76 @@ poll() {
   die "timed out after ${timeout}s waiting for: ${what}"
 }
 
-# ensure_mcp_secure_key: create the API key Secret once, with a random 48-hex-character key.
-# Re-runs keep the existing key, so clients and the E2E keep working. The key is never printed.
-ensure_mcp_secure_key() {
-  if kc -n "${DEMO_NS}" get secret "${MCP_SECURE_SECRET}" >/dev/null 2>&1; then
-    log "API key Secret ${MCP_SECURE_SECRET} exists; keeping its key"
+# ensure_random_secret <namespace> <name> <key>...: create an Opaque Secret with one random 48-hex-character value per
+# key, once. Re-runs keep the existing values. Values are generated into variables and never printed or logged.
+ensure_random_secret() {
+  local ns="$1" name="$2"
+  shift 2
+  if kc -n "${ns}" get secret "${name}" >/dev/null 2>&1; then
+    log "Secret ${name} exists in namespace ${ns}; keeping its values"
     return 0
   fi
-  local key
-  key="$(openssl rand -hex 24)" || die "could not generate an API key (is openssl on PATH?)"
-  [[ -n "${key}" ]] || die "openssl returned an empty API key"
-  log "Creating API key Secret ${MCP_SECURE_SECRET} (value not printed)"
-  kc -n "${DEMO_NS}" create -f - >/dev/null <<EOF || die "creating Secret ${MCP_SECURE_SECRET} failed"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ${MCP_SECURE_SECRET}
-  namespace: ${DEMO_NS}
-  labels:
-    app: mcp-secure
-type: Opaque
-stringData:
-  ${MCP_SECURE_SECRET_KEY}: ${key}
-EOF
+  local key value data=""
+  for key in "$@"; do
+    value="$(openssl rand -hex 24)" || die "could not generate a value for ${name} (is openssl on PATH?)"
+    [[ -n "${value}" ]] || die "openssl returned an empty value for ${name}"
+    data+="  ${key}: ${value}"$'\n'
+  done
+  log "Creating Secret ${name} in namespace ${ns} (values not printed)"
+  printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\nstringData:\n%s' \
+    "${name}" "${ns}" "${data}" | kc create -f - >/dev/null || die "creating Secret ${name} failed"
 }
 
-# mcp_secure_key: print the current API key read back from the Secret (for scripts; never log the output).
-mcp_secure_key() {
-  kc -n "${DEMO_NS}" get secret "${MCP_SECURE_SECRET}" -o jsonpath="{.data.${MCP_SECURE_SECRET_KEY}}" | base64 -d
+# retire_legacy_api_key: delete the API-key policy and Secret of v0.4.0 when they exist (idempotent).
+retire_legacy_api_key() {
+  log "Removing the retired API-key policy and Secret from ${DEMO_NS} (when present)"
+  kc -n "${DEMO_NS}" delete agentgatewaypolicy "${LEGACY_MCP_SECURE_POLICY}" --ignore-not-found >/dev/null
+  kc -n "${DEMO_NS}" delete secret "${LEGACY_MCP_SECURE_SECRET}" --ignore-not-found >/dev/null
+}
+
+# keycloak_client_secret <key>: print one client secret from the clients Secret (for scripts; never log the output).
+keycloak_client_secret() {
+  kc -n "${KEYCLOAK_NS}" get secret "${KEYCLOAK_CLIENTS_SECRET}" -o jsonpath="{.data.$1}" | base64 -d
+}
+
+# ensure_keycloak_secrets: the admin password and the two client secrets, generated once.
+ensure_keycloak_secrets() {
+  ensure_random_secret "${KEYCLOAK_NS}" "${KEYCLOAK_ADMIN_SECRET}" admin-password
+  ensure_random_secret "${KEYCLOAK_NS}" "${KEYCLOAK_CLIENTS_SECRET}" lab-agent-secret lab-guest-secret
+}
+
+# apply_keycloak_realm: render the realm template with the client secrets and store it in the realm Secret.
+# Keycloak imports the realm only when it starts (an emptyDir data volume, so a new pod imports again).
+apply_keycloak_realm() {
+  local agent guest realm
+  agent="$(keycloak_client_secret lab-agent-secret)"
+  guest="$(keycloak_client_secret lab-guest-secret)"
+  [[ -n "${agent}" && -n "${guest}" ]] || die "client secrets are missing from ${KEYCLOAK_CLIENTS_SECRET}"
+  realm="$(render "${REPO_ROOT}/manifests/keycloak/lab-realm.template.json")"
+  realm="${realm//@LAB_AGENT_SECRET@/${agent}}"
+  realm="${realm//@LAB_GUEST_SECRET@/${guest}}"
+  local encoded
+  encoded="$(printf '%s' "${realm}" | base64 | tr -d '\n')"
+  printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:\n  lab-realm.json: %s\n' \
+    "${KEYCLOAK_REALM_SECRET}" "${KEYCLOAK_NS}" "${encoded}" | kc apply --server-side --force-conflicts -f - \
+    || die "applying Secret ${KEYCLOAK_REALM_SECRET} failed"
+}
+
+# apply_keycloak: idempotently apply Keycloak (namespace, Service, Deployment), its Secrets and the realm import.
+# Called by up.sh and e2e.sh. Rollout is checked by the caller.
+apply_keycloak() {
+  apply_manifest manifests/keycloak/keycloak.yaml
+  ensure_keycloak_secrets
+  apply_keycloak_realm
 }
 
 # apply_demo: idempotently apply the demo MCP server, the open /mcp route, and the secured /mcp-secure route
-# with its API key Secret and policies. Called by up.sh and e2e.sh.
+# with its Keycloak JWT, role and rate-limit policies. Retired API-key objects are removed. Called by up.sh and e2e.sh.
 apply_demo() {
   apply_manifest manifests/demo/mcp-server.yaml
   apply_manifest manifests/demo/mcp-backend.yaml
-  ensure_mcp_secure_key
   apply_manifest manifests/demo/mcp-secure.yaml
+  retire_legacy_api_key
 }
 
 # apply_llm_policies: idempotently apply the prompt guard and request limit on the /v1 route (ollama-v1, ns llm).
