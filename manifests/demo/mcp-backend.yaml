@@ -1,0 +1,35 @@
+# Routes /mcp on the agentgateway-proxy Gateway to the demo MCP server.
+# Source: https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/ (quickstart/mcp, "Option: Service")
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: mcp-backend
+  namespace: demo
+spec:
+  mcp:
+    targets:
+      - name: mcp-target
+        static:
+          backendRef:
+            name: mcp-website-fetcher
+          port: 80
+          protocol: SSE
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp
+  namespace: demo
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mcp
+      backendRefs:
+        - name: mcp-backend
+          group: agentgateway.dev
+          kind: AgentgatewayBackend

@@ -1,0 +1,74 @@
+# In-cluster Ollama serving @LLM_MODEL@ on CPU. @OLLAMA_IMAGE@ and @LLM_MODEL@ are rendered from scripts/lib.sh.
+# The model is pulled by the container on start; the readiness probe passes only once the model is listed,
+# so "rollout status" means "model present". Models live in an emptyDir, so a pod restart re-pulls them.
+# Docs (Ollama on Kubernetes pattern): https://kagent.dev/docs/kagent/0.x/supported-providers/ollama.md
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: llm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+    spec:
+      containers:
+        - name: ollama
+          image: @OLLAMA_IMAGE@
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              ollama serve &
+              until ollama list >/dev/null 2>&1; do sleep 1; done
+              ollama pull "@LLM_MODEL@"
+              wait
+          env:
+            - name: OLLAMA_KEEP_ALIVE
+              value: "30m"
+          ports:
+            - name: http
+              containerPort: 11434
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "ollama list | grep -q '@LLM_MODEL@'"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 120
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: models
+              mountPath: /root/.ollama
+      volumes:
+        - name: models
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: llm
+spec:
+  selector:
+    app: ollama
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http

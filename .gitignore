@@ -1,0 +1,8 @@
+# Local secrets and environment (no .env.example: this setup needs no secrets)
+.env
+.env.*
+
+# Local kube/kind state and logs
+kubeconfig*
+*.kubeconfig
+*.log

@@ -1,0 +1,66 @@
+# Routes LLM traffic through agentgateway-proxy to the in-cluster Ollama.
+# /v1 (OpenAI-compatible chat completions) uses the AI backend, as in
+#   https://agentgateway.dev/docs/kubernetes/latest/integrations/llm/providers/ollama.md
+# (adapted: Ollama runs in-cluster, so a normal Service replaces the headless Service + EndpointSlice).
+# /api (Ollama native API, used by the kagent Ollama provider) uses a plain passthrough static backend.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ollama
+  namespace: llm
+spec:
+  ai:
+    provider:
+      openai:
+        model: @LLM_MODEL@
+      host: ollama.llm.svc.cluster.local
+      port: 11434
+      path: /v1/chat/completions
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: ollama-native
+  namespace: llm
+spec:
+  static:
+    host: ollama.llm.svc.cluster.local
+    port: 11434
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ollama-v1
+  namespace: llm
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - name: ollama
+          group: agentgateway.dev
+          kind: AgentgatewayBackend
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ollama-native
+  namespace: llm
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      backendRefs:
+        - name: ollama-native
+          group: agentgateway.dev
+          kind: AgentgatewayBackend

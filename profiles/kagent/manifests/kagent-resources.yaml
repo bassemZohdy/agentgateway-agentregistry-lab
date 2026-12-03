@@ -1,0 +1,54 @@
+# kagent resources for the lab. Schemas verified with `kubectl explain ... --api-version=kagent.dev/v1alpha2`
+# on kagent-crds 0.10.7. Docs: https://kagent.dev/docs/kagent/0.x/getting-started/first-mcp-tool/
+#   and https://agentgateway.dev/docs/kubernetes/latest/integrations/agent-runtimes/kagent/
+# @LLM_MODEL@ is rendered from scripts/lib.sh.
+#
+# ModelConfig: Ollama provider, reached through agentgateway-proxy (not directly).
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: lab-model
+  namespace: kagent
+spec:
+  provider: Ollama
+  model: @LLM_MODEL@
+  ollama:
+    host: agentgateway-proxy.agentgateway-system.svc.cluster.local:80
+    options:
+      num_ctx: "4096"
+---
+# RemoteMCPServer: the same streamable-HTTP MCP endpoint that manifests/demo/registry-entry.yaml publishes
+# to agentregistry. scripts/e2e.sh asserts the two URLs are equal.
+apiVersion: kagent.dev/v1alpha2
+kind: RemoteMCPServer
+metadata:
+  name: gateway-fetch
+  namespace: kagent
+spec:
+  description: Website fetcher MCP server, served through agentgateway
+  protocol: STREAMABLE_HTTP
+  url: http://agentgateway-proxy.agentgateway-system.svc.cluster.local/mcp
+  timeout: 30s
+---
+# Agent: declarative, one tool (fetch) from the gateway-fetch RemoteMCPServer.
+apiVersion: kagent.dev/v1alpha2
+kind: Agent
+metadata:
+  name: lab-agent
+  namespace: kagent
+spec:
+  description: Lab agent that can fetch web pages through the MCP server behind agentgateway
+  type: Declarative
+  declarative:
+    modelConfig: lab-model
+    systemMessage: |-
+      You are a concise assistant. Answer in one or two short sentences.
+      When the user asks for a web page, use the fetch tool.
+    tools:
+      - type: McpServer
+        mcpServer:
+          apiGroup: kagent.dev
+          kind: RemoteMCPServer
+          name: gateway-fetch
+          toolNames:
+            - fetch

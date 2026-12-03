@@ -1,0 +1,7 @@
+# Overrides for the agentregistry chart 0.4.0. Everything else uses chart defaults:
+# bundled dev/eval PostgreSQL, ClusterIP Service on 12121 (HTTP) and 31313 (MCP).
+# Reference: helm show values oci://ghcr.io/agentregistry-dev/agentregistry/charts/agentregistry --version 0.4.0
+# Docs: https://aregistry.ai/docs/setup/kubernetes.md
+database:
+  postgres:
+    type: bundled

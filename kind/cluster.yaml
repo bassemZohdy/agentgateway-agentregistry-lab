@@ -1,0 +1,7 @@
+# Single control-plane Kind cluster. The node image is pinned in scripts/lib.sh
+# (KIND_NODE_IMAGE) and passed with --image by scripts/up.sh.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: agw-registry
+nodes:
+  - role: control-plane

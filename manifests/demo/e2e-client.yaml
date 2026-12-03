@@ -1,0 +1,14 @@
+# Long-lived in-cluster client used by scripts/e2e.sh (kubectl exec). @CURL_IMAGE@ is rendered from scripts/lib.sh.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-client
+  namespace: demo
+  labels:
+    app: e2e-client
+spec:
+  containers:
+    - name: curl
+      image: @CURL_IMAGE@
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]

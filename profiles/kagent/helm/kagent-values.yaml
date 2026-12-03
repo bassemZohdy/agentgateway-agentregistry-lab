@@ -1,0 +1,33 @@
+# kagent 0.10.7 values for the lab. Everything not listed uses chart defaults.
+# Reference: https://kagent.dev/docs/kagent/0.x/resources/helm/
+# Bundled demo agents and the Grafana MCP tool are disabled to save memory; the lab uses only its own agent.
+argo-rollouts-agent:
+  enabled: false
+cilium-debug-agent:
+  enabled: false
+cilium-manager-agent:
+  enabled: false
+cilium-policy-agent:
+  enabled: false
+helm-agent:
+  enabled: false
+istio-agent:
+  enabled: false
+k8s-agent:
+  enabled: false
+kgateway-agent:
+  enabled: false
+observability-agent:
+  enabled: false
+promql-agent:
+  enabled: false
+grafana-mcp:
+  enabled: false
+# Ollama is reached through agentgateway-proxy (the gateway's /v1 and /api routes), not directly.
+providers:
+  default: ollama
+  ollama:
+    config:
+      host: agentgateway-proxy.agentgateway-system.svc.cluster.local:80
+      options:
+        num_ctx: "4096"

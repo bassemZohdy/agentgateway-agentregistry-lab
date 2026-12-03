@@ -1,0 +1,44 @@
+# Demo MCP server (website fetcher). @DEMO_MCP_IMAGE@ is rendered from scripts/lib.sh.
+# Source: https://agentgateway.dev/docs/kubernetes/latest/documentation/mcp/ (quickstart/mcp)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-website-fetcher
+  namespace: demo
+spec:
+  selector:
+    matchLabels:
+      app: mcp-website-fetcher
+  template:
+    metadata:
+      labels:
+        app: mcp-website-fetcher
+    spec:
+      containers:
+        - name: mcp-website-fetcher
+          image: @DEMO_MCP_IMAGE@
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-website-fetcher
+  namespace: demo
+  labels:
+    app: mcp-website-fetcher
+spec:
+  selector:
+    app: mcp-website-fetcher
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      appProtocol: agentgateway.dev/mcp

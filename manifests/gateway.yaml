@@ -1,0 +1,33 @@
+# Gateway agentgateway-proxy in agentgateway-system.
+# The GatewayClass "agentgateway" is created by the agentgateway chart.
+# The Service is ClusterIP (no LoadBalancer address to wait for on Kind), per
+# https://agentgateway.dev/docs/kubernetes/latest/documentation/setup/customize/configs/#clusterip-service
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: internal-gateway
+  namespace: agentgateway-system
+spec:
+  service:
+    spec:
+      type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: agentgateway-proxy
+  namespace: agentgateway-system
+spec:
+  gatewayClassName: agentgateway
+  infrastructure:
+    parametersRef:
+      name: internal-gateway
+      group: agentgateway.dev
+      kind: AgentgatewayParameters
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
