@@ -1,0 +1,51 @@
+# Policies for the LLM route /v1 (HTTPRoute llm/ollama-v1, profiles/kagent/manifests/llm-route.yaml).
+# /v1 has no auth on purpose: the kagent agent calls /api, not /v1, and the lab client is in-cluster.
+# /api (the kagent Ollama provider) has no policy, so the agent's traffic is not guarded or limited.
+# @LLM_GUARD_TRIGGER@ and @LLM_GUARD_MESSAGE@ are rendered from scripts/lib.sh (scripts/e2e.sh checks them).
+# Sources:
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/guardrails/regex.md
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/rate-limit.md
+#
+# Prompt guard: a request whose messages match the regex is rejected with 403 and the message below,
+# before it reaches Ollama. The trigger is a made-up marker, not personal data.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-v1-promptguard
+  namespace: llm
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ollama-v1
+  backend:
+    ai:
+      promptGuard:
+        request:
+          - regex:
+              action: Reject
+              matches:
+                - "@LLM_GUARD_TRIGGER@"
+            response:
+              statusCode: 403
+              message: "@LLM_GUARD_MESSAGE@"
+---
+# Local request limit (per proxy): 5 requests per second with a bucket of 5 extra (burst). A limited request
+# gets HTTP 429 with the body "rate limit exceeded". No token budget: a token window in Minutes or Hours
+# would stay drained across E2E re-runs, which makes them flaky.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: llm-v1-ratelimit
+  namespace: llm
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ollama-v1
+  traffic:
+    rateLimit:
+      local:
+        - requests: 5
+          unit: Seconds
+          burst: 5

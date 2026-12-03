@@ -8,6 +8,83 @@ export MSYS_NO_PATHCONV=1
 
 LLM_BASE="http://ollama.${LLM_NS}.svc.cluster.local:11434"
 KAGENT_A2A_URL="http://kagent-controller.${KAGENT_NS}.svc.cluster.local:${KAGENT_CONTROLLER_PORT}/api/a2a/${KAGENT_NS}/${KAGENT_AGENT}/"
+LLM_V1_URL="http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local/v1/chat/completions"
+LLM_GUARD_POLICY="llm-v1-promptguard"
+LLM_RATE_POLICY="llm-v1-ratelimit"
+LLM_PING_PROMPT="Reply with one short word: pong"
+
+# LLM_BURST_SCRIPT: runs in the client pod. Args: $1 JSON body, $2 URL, $3 request count, $4 max time (s).
+# Every request starts in the background so the burst arrives at once; each writes one "<code> <ok|limited|other>"
+# line. The gateway rejects requests over the limit immediately, while accepted ones wait for CPU inference.
+LLM_BURST_SCRIPT='body="$1"; url="$2"; n="$3"; t="$4"; dir="$(mktemp -d)"; i=0
+while [ "$i" -lt "$n" ]; do
+  i=$((i + 1))
+  ( out="$(curl -sS --max-time "$t" -X POST -H "Content-Type: application/json" \
+      --data-binary "$body" -w "\n%{http_code}" "$url" 2>/dev/null || true)"
+    code="$(printf "%s" "$out" | tail -n1)"
+    if [ "$code" = 429 ] || printf "%s" "$out" | grep -qi "rate limit"; then echo "$code limited"
+    elif [ "$code" = 200 ]; then echo "$code ok"
+    else echo "${code:-000} other"; fi > "$dir/$i" ) &
+done
+wait
+cat "$dir"/*
+rm -rf "$dir"'
+
+# llm_chat_body <prompt> <max_tokens>: a non-streaming OpenAI-style chat request for the lab model.
+llm_chat_body() {
+  jq -nc --arg m "${LLM_MODEL}" --arg p "$1" --argjson t "$2" \
+    '{model: $m, messages: [{role: "user", content: $p}], max_tokens: $t, stream: false}'
+}
+
+# llm_v1_chat <prompt> <max_tokens>: POST a chat completion to /v1 through the gateway into RESP_*.
+llm_v1_chat() {
+  split_response "$(llm_chat_body "$1" "$2" | in_cluster --max-time "${E2E_LLM_TIMEOUT}" -X POST \
+    -H 'Content-Type: application/json' --data-binary @- "${LLM_V1_URL}")"
+}
+
+# llm_v1_accepting: succeed when a tiny /v1 request is accepted (used to wait for the request bucket to refill).
+llm_v1_accepting() {
+  llm_v1_chat "${LLM_PING_PROMPT}" 1
+  [[ "${RESP_STATUS}" == "200" ]]
+}
+
+# step_kagent_policies: the /v1 prompt guard and request limit are Accepted and Attached. They are applied here
+# too, so `e2e.sh kagent` works on a cluster brought up by an earlier version of up.sh.
+step_kagent_policies() {
+  log "Kagent step f: LLM policies on /v1 (prompt guard and request limit)"
+  apply_llm_policies
+  local policy
+  for policy in "${LLM_GUARD_POLICY}" "${LLM_RATE_POLICY}"; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${LLM_NS}/${policy} Accepted=True" policy_condition_true "${policy}" Accepted "${LLM_NS}"
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${LLM_NS}/${policy} Attached=True" policy_condition_true "${policy}" Attached "${LLM_NS}"
+    pass "AgentgatewayPolicy ${LLM_NS}/${policy}: Accepted=True and Attached=True"
+  done
+}
+
+# step_kagent_guard: a prompt that contains the lab trigger is rejected by the gateway with the guard message.
+# The 403 comes from the gateway, so the request never reaches Ollama.
+step_kagent_guard() {
+  log "Kagent step b2: prompt guard rejects the trigger phrase on /v1"
+  llm_v1_chat "${LLM_GUARD_TRIGGER} ${LLM_PING_PROMPT}" 16
+  expect_eq "guarded chat completion status" 403 "${RESP_STATUS}"
+  expect_eq "guarded chat completion body is the guard message" "${LLM_GUARD_MESSAGE}" "${RESP_BODY}"
+}
+
+# step_kagent_ratelimit: a parallel burst of /v1 requests must hit the request limit (HTTP 429 or a body that
+# mentions the rate limit), and at least one must be accepted. Afterwards the bucket refills.
+step_kagent_ratelimit() {
+  log "Kagent step b3: /v1 request limit (burst of ${E2E_LLM_BURST_REQUESTS} parallel requests)"
+  local results ok_count limited_count
+  results="$(kc -n "${DEMO_NS}" exec -i "${E2E_CLIENT_POD}" -- sh -c "${LLM_BURST_SCRIPT}" sh \
+    "$(llm_chat_body "${LLM_PING_PROMPT}" 1)" "${LLM_V1_URL}" "${E2E_LLM_BURST_REQUESTS}" "${E2E_LLM_TIMEOUT}")"
+  ok_count="$(grep -c '^200 ok$' <<<"${results}" || true)"
+  limited_count="$(grep -c ' limited$' <<<"${results}" || true)"
+  printf '%s\n' "${results}" | sort | uniq -c | sed 's/^/  /'
+  if (( ok_count >= 1 )); then pass "/v1 burst: ${ok_count} request(s) accepted with HTTP 200"; else fail "/v1 burst: no request was accepted"; fi
+  if (( limited_count >= 1 )); then pass "/v1 burst: ${limited_count} request(s) rate limited"; else fail "/v1 burst: no request was rate limited"; fi
+  poll "${E2E_RATE_REFILL_TIMEOUT}" "LLM /v1 request bucket refilled" llm_v1_accepting
+  pass "/v1 request bucket accepting requests again (tiny chat completion returned 200)"
+}
 
 # step_kagent_llm: Ollama is ready, the model is present, and a chat completion through the gateway works.
 step_kagent_llm() {
@@ -18,12 +95,8 @@ step_kagent_llm() {
   expect_nonempty "model ${LLM_MODEL} is listed by Ollama" \
     "$(jq -r --arg m "${LLM_MODEL}" '.models[]? | select(.name == $m) | .name' <<<"${RESP_BODY}")"
 
-  log "Kagent step b: chat completion through agentgateway (/v1)"
-  local body
-  body="$(jq -nc --arg m "${LLM_MODEL}" \
-    '{model: $m, messages: [{role: "user", content: "Reply with one short word: pong"}], max_tokens: 16, stream: false}')"
-  split_response "$(printf '%s' "${body}" | in_cluster --max-time "${E2E_LLM_TIMEOUT}" -X POST \
-    -H 'Content-Type: application/json' --data-binary @- "http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local/v1/chat/completions")"
+  log "Kagent step b: chat completion through agentgateway (/v1, normal prompt passes the guard)"
+  llm_v1_chat "${LLM_PING_PROMPT}" 16
   expect_eq "chat completion status" 200 "${RESP_STATUS}"
   expect_nonempty "chat completion has non-empty content" \
     "$(jq -r '.choices[0].message.content // empty' <<<"${RESP_BODY}")"
@@ -83,7 +156,10 @@ step_kagent_registry() {
 
 # kagent_steps: run the kagent checks in order.
 kagent_steps() {
+  step_kagent_policies
   step_kagent_llm
+  step_kagent_guard
+  step_kagent_ratelimit
   step_kagent_crs
   step_kagent_a2a
   step_kagent_gateway_evidence

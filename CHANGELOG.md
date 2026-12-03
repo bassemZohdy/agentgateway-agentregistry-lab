@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-03
+
+### Added
+- Gateway policies on the LLM route `/v1` (kagent profile, `profiles/kagent/manifests/llm-policies.yaml`), both in
+  namespace `llm` and targeting `HTTPRoute ollama-v1`:
+  - `llm-v1-promptguard`: a regex prompt guard (`backend.ai.promptGuard`, `Reject`). A prompt containing the
+    synthetic marker `LAB-FORBIDDEN-PHRASE` gets `403` with the body `Request blocked by the lab prompt guard.`
+    before it reaches Ollama. The marker and message are set in `scripts/lib.sh`.
+  - `llm-v1-ratelimit`: a local request limit of 5 requests per second with a burst of 5 (`traffic.rateLimit`).
+    A limited request gets `429` with the body `rate limit exceeded`. No token budget (see TODO).
+- Both policies are Accepted and Attached on agentgateway 1.8.1 together on one route; both are enforced.
+- `apply_llm_policies` in `scripts/lib.sh`. `scripts/up.sh kagent` applies it after the `/v1` route, and the kagent
+  E2E applies it too, so `e2e.sh kagent` works on a cluster set up by 0.3.0.
+- Kagent E2E checks f, b, b2 and b3 (`profiles/kagent/e2e.sh`): policies accepted and attached, a normal prompt
+  still returns `200`, the trigger returns `403` with the guard message, and a parallel burst of 30 requests
+  returns both `200` and `429`, then the bucket refills. The kagent profile now runs 63 checks (was 56).
+
+### Changed
+- `policy_condition_true` in `scripts/e2e.sh` takes an optional namespace (default: the demo namespace).
+- The kagent E2E chat requests go through one helper (`llm_v1_chat`), so the burst and the guard use the same request shape.
+- The `/v1` route has no authentication, on purpose: the kagent agent calls `/api`, and the lab's clients are in
+  the cluster. `/api` has no policy. Documented in the README.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
