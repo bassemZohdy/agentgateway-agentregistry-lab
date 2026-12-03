@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- Keycloak 26.8.2 as the OIDC provider, in namespace `keycloak` and in both profiles (`manifests/keycloak/`). Dev mode
+  (`start-dev`, built-in H2 in an emptyDir, HTTP inside the cluster): lab and evaluation only.
+- Realm `lab` (`manifests/keycloak/lab-realm.template.json`): clients `lab-agent` and `lab-guest` (confidential,
+  `client_credentials`), role `mcp-user` on the `lab-agent` service account only, and an audience mapper giving
+  `aud: lab-mcp`. The realm is rendered at run time with generated client secrets and imported at Keycloak start.
+- Generated credentials (`scripts/lib.sh`, `openssl rand`), stored only in Secrets: `keycloak-admin`,
+  `keycloak-lab-clients`, `keycloak-realm-import`. Created once; re-runs keep them. Nothing is committed.
+- Gateway policies on `/mcp-secure` (`manifests/demo/mcp-secure.yaml`): `mcp-secure-jwt` (JWT, `Strict`, issuer,
+  audience, JWKS from Keycloak) and `mcp-secure-authz` (CEL: the token has realm role `mcp-user`).
+- E2E checks: Keycloak discovery and issuer, token claims for both clients, 401 without or with a malformed token, 403
+  for a valid token without the role, and the full MCP session with the `lab-agent` token. Core E2E runs 57
+  checks (was 41). The kagent profile is unchanged in its checks.
+
+### Changed
+- Breaking for clients of `/mcp-secure`: the API key is replaced by a Keycloak JWT (`Authorization: Bearer <access token>`).
+  The old Secret `mcp-secure-apikey` and policy `mcp-secure-apikey` are deleted by the next `up.sh` or `e2e.sh` run.
+- `ensure_mcp_secure_key` and `mcp_secure_key` are replaced by `ensure_random_secret`, `apply_keycloak` and
+  `apply_keycloak_realm`. `apply_demo` no longer creates a key and deletes the retired objects.
+- Rate limit on `/mcp-secure` is unchanged (per route, 5 requests per second, burst 5).
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

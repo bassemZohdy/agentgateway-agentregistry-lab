@@ -1,0 +1,79 @@
+{
+  "realm": "lab",
+  "enabled": true,
+  "sslRequired": "none",
+  "roles": {
+    "realm": [
+      {
+        "name": "@MCP_ROLE@",
+        "description": "May call the secured MCP route /mcp-secure through agentgateway"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "@LAB_AGENT_CLIENT@",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "@LAB_AGENT_SECRET@",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "mcp-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "@MCP_AUDIENCE@",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "@LAB_GUEST_CLIENT@",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "@LAB_GUEST_SECRET@",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "mcp-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "@MCP_AUDIENCE@",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-@LAB_AGENT_CLIENT@",
+      "enabled": true,
+      "serviceAccountClientId": "@LAB_AGENT_CLIENT@",
+      "realmRoles": ["@MCP_ROLE@"]
+    },
+    {
+      "username": "service-account-@LAB_GUEST_CLIENT@",
+      "enabled": true,
+      "serviceAccountClientId": "@LAB_GUEST_CLIENT@",
+      "realmRoles": []
+    }
+  ]
+}

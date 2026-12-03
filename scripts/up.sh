@@ -64,9 +64,16 @@ install_agentregistry() {
   rollout_ok "${AR_NS}" "${AR_PG_DEPLOY}"
 }
 
-# install_demo: apply the demo MCP server, the /mcp and /mcp-secure routes, and the auth and rate-limit policies.
+# install_keycloak: deploy Keycloak in dev mode (realm imported at start), the OIDC issuer for /mcp-secure.
+install_keycloak() {
+  log "Installing Keycloak (OIDC provider for /mcp-secure, dev mode; the first start pulls the image)"
+  apply_keycloak
+  rollout_ok "${KEYCLOAK_NS}" "${KEYCLOAK_DEPLOY}" "${KEYCLOAK_ROLLOUT_TIMEOUT}"
+}
+
+# install_demo: apply the demo MCP server, the /mcp and /mcp-secure routes, and the JWT, role and rate-limit policies.
 install_demo() {
-  log "Applying demo MCP server, routes and MCP policies (the API key Secret is created only once)"
+  log "Applying demo MCP server, routes and MCP policies (Keycloak secrets are created only once)"
   apply_demo
 }
 
@@ -114,6 +121,7 @@ main() {
   install_agentgateway
   apply_gateway
   install_agentregistry
+  install_keycloak
   install_demo
   if [[ "${PROFILE}" == "kagent" ]]; then
     install_llm
