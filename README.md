@@ -12,7 +12,7 @@ generated on your machine when the lab starts and stored only in the cluster (se
 
 ## Features
 
-Plan ~73% · 2026-12-04
+Plan ~74% · 2026-12-04
 
 - Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
 - Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
@@ -33,8 +33,8 @@ Plan ~73% · 2026-12-04
 - Demo fleet: random 2–5 small CPU models served through `/models/` routes (M · built · 2026-12-04)
 - External A2A agent through the governed gateway route + catalog record (M · built · 2026-12-04)
 - Registry deploy-to-runtime: registry-owned agent deployed by agentregistry (L · built · 2026-12-04)
+- kagent with a hosted LLM (OpenRouter free tier, optional key) (S · built · 2026-12-04)
 - CI on a Linux runner (M · planned · 2026-12-04)
-- kagent with a hosted LLM (S · planned · 2026-12-04)
 
 ## Architecture
 
@@ -414,9 +414,15 @@ scripts/down.sh                         delete the cluster
 
 ## Not included
 
-- The kagent **runtime that uses a hosted LLM** (OpenAI, Anthropic): this lab uses only the in-cluster Ollama.
-- **agentregistry deploy-to-runtime** (deploying a published agent or MCP server from the registry):
-  the registry entry is only registered and discovered, not deployed.
+- A hosted LLM **key** is never needed to run the lab: the hosted tier (`kagent with a hosted LLM`,
+  OpenRouter free models, see [Agent archetypes](#agent-archetypes-internal-and-external)) activates
+  only when `OPENROUTER_API_KEY` is set in the environment, and the key lives in a Kubernetes Secret
+  at run time. Without it the lab passes identically. The hosted tier covers one demo agent; paid
+  models, per-agent model selection and agentregistry model artifacts (`provider: bedrock` only in
+  OSS 0.4.0) are not built.
+- **agentregistry deploy-to-runtime** for MCP servers: the registry-owned deployment covers an Agent
+  with an image; source-package MCP server deploys are not built (all lab MCP entries are remote
+  URLs, which are correctly non-deployable).
 - Authentication on the open `/mcp` route (kept open on purpose, for the registry and kagent), and on `/v1`
   (a deliberate choice, see [Gateway policies on the LLM route `/v1`](#gateway-policies-on-the-llm-route-v1)).
   `/api` has no policy. Token budgets on `/v1`, per-tool authorization (CEL on `mcp.tool`), per-caller rate limits

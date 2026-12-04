@@ -268,12 +268,49 @@ EOF
   fi
 }
 
+# step_hosted_models: the optional hosted tier. Skipped entirely when OPENROUTER_API_KEY is not set.
+# With a key: the ModelConfig and hosted agent are applied, the free models answer direct OpenRouter
+# chats from the client pod (key read from the Secret, sent as a header, never printed), and the
+# hosted agent answers over A2A (its tool traffic crosses the gateway via gateway-fetch).
+step_hosted_models() {
+  if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    log "Kagent step o: hosted models skipped (OPENROUTER_API_KEY is not set)"
+    return 0
+  fi
+  log "Kagent step o: hosted models via OpenRouter (${HOSTED_MODEL}, ${HOSTED_MODEL_EXTRA})"
+  ensure_openrouter_secret
+  apply_manifest profiles/kagent/manifests/hosted-model.yaml
+  poll 180 "ModelConfig ${HOSTED_MODEL_CONFIG} accepted" \
+    bash -c "kubectl --context ${KUBE_CONTEXT} -n ${KAGENT_NS} get modelconfig ${HOSTED_MODEL_CONFIG} -o json | jq -e '.status.conditions[]? | select(.type == \"Accepted\" and .status == \"True\")'"
+  pass "ModelConfig ${HOSTED_MODEL_CONFIG} is Accepted"
+  rollout_ok "${KAGENT_NS}" "${HOSTED_AGENT}" "${HOSTED_ROLLOUT_TIMEOUT}"
+  local key body m
+  key="$(openrouter_key)"
+  for m in "${HOSTED_MODEL}" "${HOSTED_MODEL_EXTRA}"; do
+    body="$(jq -nc --arg m "${m}" --arg p "${LLM_PING_PROMPT}" \
+      '{model: $m, messages: [{role: "user", content: $p}], max_tokens: 64}')"
+    split_response "$(printf '%s' "${body}" | kc -n "${DEMO_NS}" exec -i "${E2E_CLIENT_POD}" -- curl -sS -D - -o - \
+      --max-time "${E2E_LLM_TIMEOUT}" -X POST -H "Authorization: Bearer ${key}" \
+      -H 'Content-Type: application/json' --data-binary @- "${OPENROUTER_BASE_URL}/chat/completions")"
+    expect_eq "hosted model ${m} chat completion status" 200 "${RESP_STATUS}"
+    expect_nonempty "hosted model ${m} chat completion has non-empty content" \
+      "$(jq -r '.choices[0].message.content // empty' <<<"${RESP_BODY}")"
+  done
+  split_response "$(printf '%s' '{"jsonrpc":"2.0","id":"h1","method":"message/send","params":{"message":{"role":"user","messageId":"h-msg-1","parts":[{"kind":"text","text":"Say hello in one short sentence."}]}}}' \
+    | in_cluster --max-time "${E2E_AGENT_TIMEOUT}" -X POST -H 'Content-Type: application/json' \
+    --data-binary @- "http://kagent-controller.${KAGENT_NS}.svc.cluster.local:${KAGENT_CONTROLLER_PORT}/api/a2a/${KAGENT_NS}/${HOSTED_AGENT}/")"
+  expect_eq "hosted agent A2A message/send status" 200 "${RESP_STATUS}"
+  expect_nonempty "hosted agent reply text is non-empty" \
+    "$(json_of "${RESP_BODY}" | jq -r '[.. | objects | select(.kind? == "text") | .text // empty] | join(" ")')"
+}
+
 # kagent_steps: run the kagent checks in order. The fleet MCP servers and skills are already checked
 # by the core steps (11-13); this profile adds the fleet agents (the kagent side of the fleet).
 kagent_steps() {
   step_kagent_policies
   step_kagent_llm
   step_model_fleet
+  step_hosted_models
   step_kagent_guard
   step_kagent_ratelimit
   step_kagent_crs

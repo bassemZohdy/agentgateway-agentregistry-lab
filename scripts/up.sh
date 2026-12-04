@@ -125,6 +125,20 @@ install_deploy_runtime() {
   build_push_owned_agent
 }
 
+# install_hosted_models: the optional hosted tier (OpenRouter free models). Skipped with a log when
+# OPENROUTER_API_KEY is not set in the environment. Applies the hosted ModelConfig and demo agent
+# (the API key flows from the environment into a Kubernetes Secret; nothing is printed or committed).
+install_hosted_models() {
+  if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    log "OPENROUTER_API_KEY is not set; hosted models skipped (the lab works without any API key)"
+    return 0
+  fi
+  log "Applying the hosted model tier (OpenRouter free models; key from the environment into a Secret)"
+  ensure_openrouter_secret
+  apply_manifest profiles/kagent/manifests/hosted-model.yaml
+  rollout_ok "${KAGENT_NS}" "${HOSTED_AGENT}" "${HOSTED_ROLLOUT_TIMEOUT}"
+}
+
 # summary: print the endpoints a user needs next.
 summary() {
   log "Cluster ${CLUSTER_NAME} is ready (context ${KUBE_CONTEXT}, profile ${PROFILE})"
@@ -149,6 +163,7 @@ main() {
     install_llm
     install_kagent
     install_deploy_runtime
+    install_hosted_models
     log "Applying the demo fleet agents (the kagent side of the fleet)"
     apply_fleet_agents
   fi

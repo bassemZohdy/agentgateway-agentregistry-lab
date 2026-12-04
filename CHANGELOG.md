@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-04
+
+### Added
+- Hosted-model tier (optional; the last planned feature): kagent `ModelConfig lab-hosted-model` on an
+  OpenRouter free-tier model (`meta-llama/llama-3.3-70b-instruct:free`; env-overridable) plus a demo
+  `Agent hosted-agent` that reuses the `gateway-fetch` MCP tool, so its tool traffic still crosses
+  agentgateway.
+  - The API key lives only in a Kubernetes Secret (`kagent/openrouter-key`, key `api-key`), created
+    from the `OPENROUTER_API_KEY` environment variable at run time — never printed, never committed.
+  - kagent calls OpenRouter directly (`spec.openAI.baseUrl`); agentgateway 1.8.1 backends cannot
+    inject a provider key themselves (backend-level auth is a newer-CRD feature), so the gateway is
+    not in the hosted model's chat path — the hosted agent's tool path still is.
+  - Fully skip-safe: without the key, `up.sh` and the E2E log "hosted models skipped" and the lab
+    still passes with zero checks skipped silently (the step logs its skip). With the key, the E2E
+    adds step o: ModelConfig accepted, hosted agent rollout, direct chat completions for both free
+    models (key read from the Secret in-cluster, never printed), and an A2A round trip.
+- Verified: `e2e.sh kagent` 187 checks, exit 0, with the tier skipped (no key set). The with-key run
+  follows once the owner sets the variable.
+
 ## [0.10.0] - 2026-12-04
 
 ### Added

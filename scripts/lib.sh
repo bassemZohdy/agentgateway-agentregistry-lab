@@ -110,6 +110,37 @@ E2E_LLM_BURST_REQUESTS=30                     # parallel /v1 requests in the LLM
 LLM_GUARD_TRIGGER="LAB-FORBIDDEN-PHRASE"
 LLM_GUARD_MESSAGE="Request blocked by the lab prompt guard."
 
+# --- Hosted models via OpenRouter (optional; needs OPENROUTER_API_KEY in the environment) -----
+# Free-tier OpenRouter models. The API key lives ONLY in a Kubernetes Secret created from the
+# OPENROUTER_API_KEY environment variable at run time (never printed, never committed). kagent's
+# ModelConfig carries the key via apiKeySecret and calls OpenRouter directly (agentgateway 1.8.1
+# backends cannot inject a provider key themselves; newer versions add backend-level auth).
+OPENROUTER_KEY_SECRET="openrouter-key"   # namespace kagent, key api-key
+OPENROUTER_BASE_URL="https://openrouter.ai/api/v1"
+HOSTED_MODEL="meta-llama/llama-3.3-70b-instruct:free"      # serves the hosted kagent agent
+HOSTED_MODEL_EXTRA="deepseek/deepseek-chat-v3-0324:free"   # second free model, E2E chat checks only
+HOSTED_MODEL_CONFIG="lab-hosted-model"
+HOSTED_AGENT="hosted-agent"
+HOSTED_ROLLOUT_TIMEOUT="600s"
+
+# ensure_openrouter_secret: create/update the OpenRouter key Secret from the environment. Returns 1
+# (without side effects) when OPENROUTER_API_KEY is unset, so callers can skip the hosted tier.
+ensure_openrouter_secret() {
+  if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    return 1
+  fi
+  kc -n "${KAGENT_NS}" create secret generic "${OPENROUTER_KEY_SECRET}" \
+    --from-literal="api-key=${OPENROUTER_API_KEY}" --dry-run=client -o yaml 2>/dev/null \
+    | kc apply --server-side --force-conflicts -f - >/dev/null \
+    || die "creating Secret ${OPENROUTER_KEY_SECRET} failed"
+  log "Secret ${KAGENT_NS}/${OPENROUTER_KEY_SECRET} created/updated from OPENROUTER_API_KEY (value not printed)"
+}
+
+# openrouter_key: read the key from the Secret for in-cluster requests (never printed).
+openrouter_key() {
+  kc -n "${KAGENT_NS}" get secret "${OPENROUTER_KEY_SECRET}" -o jsonpath='{.data.api-key}' | base64 -d
+}
+
 # --- Helpers ----------------------------------------------------------------
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -127,6 +158,8 @@ render() {
       -e "s|@A2A_TEST_IMAGE@|${A2A_TEST_IMAGE}|g" \
       -e "s|@OLLAMA_IMAGE@|${OLLAMA_IMAGE}|g" \
       -e "s|@LLM_MODEL@|${LLM_MODEL}|g" \
+      -e "s|@HOSTED_MODEL@|${HOSTED_MODEL}|g" \
+      -e "s|@OPENROUTER_BASE_URL@|${OPENROUTER_BASE_URL}|g" \
       -e "s|@LLM_GUARD_TRIGGER@|${LLM_GUARD_TRIGGER}|g" \
       -e "s|@LLM_GUARD_MESSAGE@|${LLM_GUARD_MESSAGE}|g" \
       -e "s|@KEYCLOAK_IMAGE@|${KEYCLOAK_IMAGE}|g" \
