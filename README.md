@@ -30,6 +30,7 @@ Plan ~69% · 2026-12-03
 - Demo fleet: random 2–5 kagent agents wired to the fleet MCPs (M · built · 2026-12-03)
 - Demo fleet: random 2–5 skills registered in the catalog (S · built · 2026-12-03)
 - Demo fleet: random 2–5 prompts registered in the catalog (S · built · 2026-12-04)
+- Demo fleet: random 2–5 small CPU models served through `/models/` routes (M · built · 2026-12-04)
 - External A2A agent through the governed gateway route + catalog record (M · built · 2026-12-04)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
@@ -124,11 +125,19 @@ randomly once and persisted in ConfigMap `fleet-counts` (namespace `demo`), so r
 | Agent | `fleet-agent-<i>`: declarative kagent `Agent` (model `lab-model`) whose tool is `RemoteMCPServer fleet-mcp-<i>` → gateway `/mcp-fleet-<i>` | `kagent` namespace | kagent |
 | Skill | `fleet-skill-<i>`: a metadata-only catalog `Skill` entry (the shape the `arctl` skill scaffold publishes) | agentregistry catalog only | core |
 | Prompt | `fleet-prompt-<i>`: a catalog `Prompt` entry with `spec.content` + description (the shape the `arctl` prompt scaffold publishes) | agentregistry catalog only | core |
+| Model | `model-<slug>`: a small CPU model from a catalog of five (smollm:135m, qwen2.5:0.5b, tinyllama:1.1b, qwen2.5:1.5b, llama3.2:1b), pulled by the shared Ollama and served through `HTTPRoute /models/<slug>` | `llm` namespace (one Ollama pod) | kagent |
 
 Decisions:
 
 - **Skills are catalog-only.** A skill is a referenced artifact (instructions), not a runtime object;
   there is nothing to deploy for it. Its entry needs only `metadata.name` and `spec.title/description`.
+- **The model fleet shares one Ollama pod.** The chosen models (the kagent default `LLM_MODEL` always
+  first, then random extras from the catalog) are persisted in ConfigMap `fleet-counts` (key
+  `model_names`), and ConfigMap `ollama-models` (namespace `llm`) carries the same list to the Ollama
+  pod, which pulls every model on start. One `AgentgatewayBackend` (AI, one pinned model) and one
+  `HTTPRoute /models/<slug>` route per model. Routes live under `/models/` so they cannot collide with
+  the `/v1` prefix of the default model; the model routes carry no policies (consistent with `/api`).
+  First run can pull up to ~4 GB of models; a pod restart re-pulls (emptyDir).
 - **No registry `Agent` artifacts for the fleet.** A catalog Agent requires a built OCI image (or a git
   source); the lab builds no images. The fleet agents are kagent Agents, visible in the kagent UI and
   backed by the in-cluster Ollama model.
@@ -314,6 +323,9 @@ applied here, after the core steps):
   kagent `RemoteMCPServer` URL equals the registry URL.
 - h. The fleet agents (2–5, the kagent side of the fleet): every `Agent fleet-agent-<i>` is `Ready`, its
   `RemoteMCPServer fleet-mcp-<i>` discovered `fetch` through the gateway, and its rollout is complete.
+- m. The model fleet (2–5 tiny CPU models, chosen once and persisted): every model is pulled by the
+  shared Ollama and answers a chat completion through its own `/models/<slug>` route, with the
+  response naming the requested model.
 
 Every check prints `PASS:` or `FAIL:`. The first failure exits non-zero.
 

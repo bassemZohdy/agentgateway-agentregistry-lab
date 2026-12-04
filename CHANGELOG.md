@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-04
+
+### Added
+- Model fleet (kagent profile, `scripts/fleet.sh`): 2–5 tiny CPU models chosen once from a catalog of
+  five (`smollm:135m`, `qwen2.5:0.5b`, `tinyllama:1.1b`, `qwen2.5:1.5b`, `llama3.2:1b`) and persisted
+  in ConfigMap `fleet-counts` (key `model_names`; the kagent default `LLM_MODEL` is always a member).
+  The chosen list reaches the shared Ollama pod through ConfigMap `ollama-models` (namespace `llm`),
+  which the pod reads at start to pull every model.
+  - One `AgentgatewayBackend` (AI, one pinned model) and one `HTTPRoute /models/<slug>` per model;
+    routes live under `/models/` so they cannot collide with the `/v1` prefix route. No policies on
+    the model routes (consistent with `/api`).
+  - `install_llm` creates the ConfigMap before applying `profiles/kagent/manifests/ollama.yaml` (the
+    pod reads it at start); the Ollama memory limit is raised to 4 Gi (request 2 Gi) for the larger
+    fleet models; the readiness probe still checks the default model, and the E2E waits for the rest.
+  - Kagent E2E step m: every model listed by Ollama, and a chat completion through each model's route
+    returning 200, non-empty content, and the requested model name in the response.
+- `ensure_model_fleet`, `apply_model_fleet_config` and `apply_model_fleet_routes` in
+  `scripts/fleet.sh`; `MODEL_FLEET_PULL_TIMEOUT` (900s) for the first pull of up to ~4 GB of models.
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

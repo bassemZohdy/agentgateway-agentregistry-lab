@@ -263,3 +263,112 @@ apply_fleet_agents() {
   done
   log "Fleet: ${FLEET_AGENTS} agent(s) applied in ${KAGENT_NS}"
 }
+
+# --- Model fleet (kagent profile): tiny CPU models served by the shared Ollama ---
+
+# Tiny CPU models (each fits the Ollama memory limit; sizes ~90 MB to ~1.3 GB pulled).
+MODEL_FLEET_CATALOG=("smollm:135m" "qwen2.5:0.5b" "tinyllama:1.1b" "qwen2.5:1.5b" "llama3.2:1b")
+MODEL_FLEET_CONFIGMAP="ollama-models"   # namespace llm, key models (comma-separated); read by the Ollama pod
+
+# model_slug <model>: a DNS-safe path segment for the model's gateway route ("qwen2.5:0.5b" -> "qwen2.5-0.5b").
+model_slug() { printf '%s' "$1" | tr ':' '-'; }
+
+# ensure_model_fleet: choose the model fleet once — LLM_MODEL first (the kagent default must stay
+# served), then random extras from the catalog without replacement — and persist the comma-separated
+# list in ConfigMap fleet-counts (key model_names). Sets MODEL_FLEET (array) and MODEL_FLEET_COUNT.
+# A ConfigMap from before the model fleet gains its model_names key on the first run (patched once).
+ensure_model_fleet() {
+  local cm="${FLEET_COUNTS_CONFIGMAP}" names
+  ensure_fleet_counts
+  names="$(kc -n "${DEMO_NS}" get configmap "${cm}" -o jsonpath='{.data.model_names}')"
+  if [[ -n "${names}" ]]; then
+    IFS=',' read -r -a MODEL_FLEET <<<"${names}"
+  else
+    local range=$((FLEET_MAX - FLEET_MIN + 1)) n i m
+    n=$(( (RANDOM % range) + FLEET_MIN ))
+    MODEL_FLEET=("${LLM_MODEL}")
+    local catalog=()
+    for m in "${MODEL_FLEET_CATALOG[@]}"; do
+      [[ "${m}" == "${LLM_MODEL}" ]] || catalog+=("${m}")
+    done
+    while (( ${#MODEL_FLEET[@]} < n && ${#catalog[@]} > 0 )); do
+      i=$(( RANDOM % ${#catalog[@]} ))
+      MODEL_FLEET+=("${catalog[$i]}")
+      catalog=("${catalog[@]:0:i}" "${catalog[@]:$((i + 1))}")
+    done
+    names="$(IFS=','; printf '%s' "${MODEL_FLEET[*]}")"
+    kc -n "${DEMO_NS}" patch configmap "${cm}" -p "{\"data\":{\"model_names\":\"${names}\"}}" >/dev/null \
+      || die "patching ConfigMap ${cm} with the model fleet failed"
+    log "Chosen model fleet: ${names}"
+  fi
+  MODEL_FLEET_COUNT=${#MODEL_FLEET[@]}
+  for m in "${MODEL_FLEET[@]}"; do
+    [[ "${m}" == "${LLM_MODEL}" ]] || [[ " ${MODEL_FLEET_CATALOG[*]} " == *" ${m} "* ]] \
+      || die "model ${m} is not in the model fleet catalog"
+  done
+}
+
+# model_fleet_yaml: an AgentgatewayBackend (AI, one pinned model) and an HTTPRoute /models/<slug> for
+# every fleet model, in the llm namespace. Routes live under /models/ so they cannot collide with the
+# /v1 prefix route of the default model.
+model_fleet_yaml() {
+  local m out="" slug
+  for m in "${MODEL_FLEET[@]}"; do
+    slug="$(model_slug "${m}")"
+    out+="---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: model-${slug}
+  namespace: ${LLM_NS}
+spec:
+  ai:
+    provider:
+      openai:
+        model: ${m}
+      host: ollama.${LLM_NS}.svc.cluster.local
+      port: 11434
+      path: /v1/chat/completions
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: model-${slug}
+  namespace: ${LLM_NS}
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: ${AGW_NS}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /models/${slug}
+      backendRefs:
+        - name: model-${slug}
+          group: agentgateway.dev
+          kind: AgentgatewayBackend
+"
+  done
+  printf '%s' "${out}"
+}
+
+# apply_model_fleet_config: create/update ConfigMap ollama-models (ns llm) with the chosen model list.
+# The Ollama pod reads this key and pulls every model on start. Call BEFORE applying ollama.yaml.
+apply_model_fleet_config() {
+  ensure_model_fleet
+  local names
+  names="$(IFS=','; printf '%s' "${MODEL_FLEET[*]}")"
+  printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\n  namespace: %s\ndata:\n  models: "%s"\n' \
+    "${MODEL_FLEET_CONFIGMAP}" "${LLM_NS}" "${names}" \
+    | kc apply --server-side --force-conflicts -f - >/dev/null
+  log "Model fleet ConfigMap ${LLM_NS}/${MODEL_FLEET_CONFIGMAP}: ${names}"
+}
+
+# apply_model_fleet_routes: apply one backend + route per fleet model. Route/policy condition polls
+# live in the E2E (the up.sh path has no pass/fail helpers). Idempotent.
+apply_model_fleet_routes() {
+  ensure_model_fleet
+  model_fleet_yaml | kc apply --server-side --force-conflicts -f - >/dev/null
+  log "Model fleet routes applied in ${LLM_NS} (${MODEL_FLEET_COUNT} model(s))"
+}

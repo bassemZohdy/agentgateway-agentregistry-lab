@@ -11,7 +11,8 @@ A Kind cluster running **agentgateway** and **agentregistry** with an automated 
   servers, skills and prompts (a random 2–5 instances of each, registered through the secured `/v0`
   route), and the external A2A agent archetype behind a governed gateway route. No LLM.
 - `kagent`: core plus in-cluster Ollama (`qwen2.5:0.5b`, no API key, no outside subscription), LLM routes and
-  policies, kagent, and the fleet agents wired to the fleet MCPs.
+  policies, kagent, the fleet agents wired to the fleet MCPs, and a model fleet (2–5 tiny CPU models on
+  the shared Ollama, each behind its own `/models/` gateway route).
 
 Everything runs from `scripts/` with `up.sh`, `e2e.sh` and `down.sh`, each taking `core` or `kagent`.
 
@@ -35,7 +36,7 @@ scripts/down.sh           # deletes the cluster
 | Path | Purpose |
 |---|---|
 | `scripts/lib.sh` | All version pins and image digests, plus helpers: `kc`, `hc`, `render` (`@PLACEHOLDER@` tokens), `apply_manifest`, `poll`, `rollout_ok`, `ensure_random_secret`, `apply_keycloak`, `apply_demo`, `apply_llm_policies`, `apply_registry_route` |
-| `scripts/fleet.sh` | Demo fleet: random 2–5 instances each of MCP servers (core), skills and prompts (core, catalog-only) and agents (kagent side); counts persisted in ConfigMap `fleet-counts` (ns demo) |
+| `scripts/fleet.sh` | Demo fleet: random 2–5 instances each of MCP servers (core), skills and prompts (core, catalog-only), agents (kagent side) and small CPU models (kagent side, shared Ollama); counts persisted in ConfigMap `fleet-counts` (ns demo) |
 | `scripts/up.sh`, `e2e.sh`, `down.sh` | Install, verify, tear down |
 | `manifests/gateway.yaml` | Gateway `agentgateway-proxy` (ClusterIP via `AgentgatewayParameters`) |
 | `manifests/registry/registry-route.yaml` | Secured `/v0` registry route (JWT, role, rate limit) |

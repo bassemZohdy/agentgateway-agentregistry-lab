@@ -84,15 +84,19 @@ install_demo() {
   apply_demo
 }
 
-# install_llm: deploy Ollama with the model, then route /v1 and /api through agentgateway-proxy.
+# install_llm: create the model-fleet ConfigMap first (the Ollama pod reads it at start), deploy
+# Ollama with the fleet, then route /v1 and /api through agentgateway-proxy, and add one route per
+# fleet model under /models/.
 install_llm() {
-  log "Deploying Ollama with model ${LLM_MODEL} (first start pulls the model; this can take minutes)"
+  apply_model_fleet_config
+  log "Deploying Ollama with the model fleet (first start pulls every model; this can take minutes)"
   apply_manifest profiles/kagent/manifests/ollama.yaml
   rollout_ok "${LLM_NS}" "${OLLAMA_DEPLOY}" "${LLM_ROLLOUT_TIMEOUT}"
   log "Routing LLM traffic through agentgateway"
   apply_manifest profiles/kagent/manifests/llm-route.yaml
   log "Applying LLM policies on /v1 (prompt guard and request limit; /api is not limited)"
   apply_llm_policies
+  apply_model_fleet_routes
 }
 
 # install_kagent: install kagent 0.10.x with Ollama as the default provider through the gateway.

@@ -1,6 +1,9 @@
-# In-cluster Ollama serving @LLM_MODEL@ on CPU. @OLLAMA_IMAGE@ and @LLM_MODEL@ are rendered from scripts/lib.sh.
-# The model is pulled by the container on start; the readiness probe passes only once the model is listed,
-# so "rollout status" means "model present". Models live in an emptyDir, so a pod restart re-pulls them.
+# In-cluster Ollama serving the model fleet on CPU. @OLLAMA_IMAGE@ and @LLM_MODEL@ are rendered from
+# scripts/lib.sh. The pod reads its model list (comma-separated) from ConfigMap ollama-models (created
+# by scripts/fleet.sh apply_model_fleet_config BEFORE this manifest is applied) and pulls every model
+# on start; the readiness probe passes only once the default model (@LLM_MODEL@, always in the fleet)
+# is listed, so "rollout status" means "default model present" — the E2E waits for the rest. Models
+# live in an emptyDir, so a pod restart re-pulls them.
 # Docs (Ollama on Kubernetes pattern): https://kagent.dev/docs/kagent/0.x/supported-providers/ollama.md
 apiVersion: v1
 kind: Namespace
@@ -31,11 +34,18 @@ spec:
             - |
               ollama serve &
               until ollama list >/dev/null 2>&1; do sleep 1; done
-              ollama pull "@LLM_MODEL@"
+              for m in $(printf '%s' "${OLLAMA_FLEET}" | tr ',' ' '); do
+                ollama pull "${m}"
+              done
               wait
           env:
             - name: OLLAMA_KEEP_ALIVE
               value: "30m"
+            - name: OLLAMA_FLEET
+              valueFrom:
+                configMapKeyRef:
+                  name: ollama-models
+                  key: models
           ports:
             - name: http
               containerPort: 11434
@@ -49,10 +59,10 @@ spec:
           resources:
             requests:
               cpu: 500m
-              memory: 1Gi
+              memory: 2Gi
             limits:
               cpu: "2"
-              memory: 2Gi
+              memory: 4Gi
           volumeMounts:
             - name: models
               mountPath: /root/.ollama

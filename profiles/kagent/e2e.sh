@@ -9,6 +9,7 @@ export MSYS_NO_PATHCONV=1
 LLM_BASE="http://ollama.${LLM_NS}.svc.cluster.local:11434"
 KAGENT_A2A_URL="http://kagent-controller.${KAGENT_NS}.svc.cluster.local:${KAGENT_CONTROLLER_PORT}/api/a2a/${KAGENT_NS}/${KAGENT_AGENT}/"
 LLM_V1_URL="http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local/v1/chat/completions"
+MODEL_FLEET_PULL_TIMEOUT=900   # first pull of up to ~4 GB of models into the emptyDir
 LLM_GUARD_POLICY="llm-v1-promptguard"
 LLM_RATE_POLICY="llm-v1-ratelimit"
 LLM_PING_PROMPT="Reply with one short word: pong"
@@ -102,6 +103,49 @@ step_kagent_llm() {
     "$(jq -r '.choices[0].message.content // empty' <<<"${RESP_BODY}")"
 }
 
+# step_model_fleet: every model of the model fleet (LLM_MODEL plus random extras, persisted in
+# ConfigMap fleet-counts key model_names) is pulled by the shared Ollama and answers a chat completion
+# through its own /models/<slug> route, with the response naming the requested model.
+step_model_fleet() {
+  apply_model_fleet_config
+  log "Kagent step m: model fleet (${MODEL_FLEET_COUNT} model(s)): ${MODEL_FLEET[*]}"
+  # Re-apply the Ollama manifest so a cluster started before the model fleet picks up the
+  # ConfigMap env (a changed spec restarts the pod, which re-pulls into the fresh emptyDir).
+  apply_manifest profiles/kagent/manifests/ollama.yaml
+  rollout_ok "${LLM_NS}" "${OLLAMA_DEPLOY}" "${LLM_ROLLOUT_TIMEOUT}"
+  apply_model_fleet_routes
+  local m slug listed i tags
+  log "Kagent step m: waiting for every fleet model to be pulled (up to ${MODEL_FLEET_PULL_TIMEOUT}s)"
+  tags=""
+  for ((i = 0; i < MODEL_FLEET_PULL_TIMEOUT; i += 5)); do
+    split_response "$(in_cluster "${LLM_BASE}/api/tags" < /dev/null)" || true
+    if [[ "${RESP_STATUS}" == "200" ]]; then
+      tags="${RESP_BODY}"
+      listed=true
+      for m in "${MODEL_FLEET[@]}"; do
+        grep -q "\"name\":\"${m}\"" <<<"${tags}" || listed=false
+      done
+      [[ "${listed}" == true ]] && break
+    fi
+    sleep 5
+  done
+  for m in "${MODEL_FLEET[@]}"; do
+    expect_eq "model ${m} is pulled and listed by Ollama" "${m}" \
+      "$(jq -r --arg m "${m}" '.models[]? | select(.name == $m) | .name' <<<"${tags}")"
+  done
+  for m in "${MODEL_FLEET[@]}"; do
+    slug="$(model_slug "${m}")"
+    split_response "$(llm_chat_body "${LLM_PING_PROMPT}" 16 | in_cluster --max-time "${E2E_LLM_TIMEOUT}" \
+      -X POST -H 'Content-Type: application/json' --data-binary @- \
+      "${GW_BASE}/models/${slug}")"
+    expect_eq "model ${m} chat completion via /models/${slug} status" 200 "${RESP_STATUS}"
+    expect_nonempty "model ${m} chat completion has non-empty content" \
+      "$(jq -r '.choices[0].message.content // empty' <<<"${RESP_BODY}")"
+    expect_eq "model ${m} response names the requested model" "${m}" \
+      "$(jq -r '.model // empty' <<<"${RESP_BODY}")"
+  done
+}
+
 # step_kagent_crs: the kagent resources are accepted, the MCP server exposes fetch, and the agent is ready.
 step_kagent_crs() {
   log "Kagent step c: kagent resources healthy"
@@ -167,6 +211,7 @@ step_kagent_registry() {
 kagent_steps() {
   step_kagent_policies
   step_kagent_llm
+  step_model_fleet
   step_kagent_guard
   step_kagent_ratelimit
   step_kagent_crs
