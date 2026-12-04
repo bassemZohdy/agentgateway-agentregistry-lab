@@ -20,8 +20,8 @@ Everything runs from `scripts/` with `up.sh`, `e2e.sh` and `down.sh`, each takin
 
 ```bash
 scripts/up.sh core        # or: kagent. Idempotent; safe to re-run.
-scripts/e2e.sh core       # last known: 131 checks with the current fleet (2 MCPs, 4 skills, 3 prompts) + external agent, exit 0
-scripts/e2e.sh kagent     # last known: 187 checks (core + 2 fleet agents + registry-owned deploy), exit 0
+scripts/e2e.sh core       # last known: 142 checks with the current fleet (2 MCPs, 4 skills, 3 prompts) + external agent, exit 0
+scripts/e2e.sh kagent     # last known: 210 checks (core + 2 fleet agents + registry-owned deployments), exit 0
                           # hosted-model step o runs when OPENROUTER_API_KEY is set (skipped otherwise)
 scripts/down.sh           # deletes the cluster
 ```
@@ -103,9 +103,10 @@ registry**), Keycloak 26.8.2, Ollama 0.40.19, Kind node v1.37.0. Images are pinn
 
 ## Verified vs not verified
 
-Verified on the live cluster by running it: `e2e.sh core` (131 checks with the current fleet, exit 0) and
-`e2e.sh kagent` (160 checks, exit 0); the `/mcp-secure`, `registry-v0` and `a2a-external` policies
-Accepted and Attached; a scan of the repo for the generated secrets found nothing.
+Verified on the live cluster by running it: `e2e.sh core` (142 checks with the current fleet, exit 0) and
+`e2e.sh kagent` (210 checks, exit 0); the `/mcp-secure`, `registry-v0` and `a2a-external` policies
+Accepted and Attached; the registry-owned Agent and MCP deployments running with `GET /v0/deployments`
+listing both; a scan of the repo for the generated secrets found nothing.
 
 Not verified: a clean kagent bring-up from an empty image cache; shellcheck (not installed); tool calling by
 the agent with the 0.5B model; the README's hand-run Keycloak curl steps; the Keycloak admin console in a

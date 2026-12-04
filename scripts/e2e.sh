@@ -488,6 +488,43 @@ EOF
   rm -rf "${tmp}"
 }
 
+# step_catalog: every fleet artifact kind is listed by the registry through the secured /v0 route
+# (MCP servers, skills, prompts and the external agent record), and unknown entries of the other
+# kinds return 404 (the unknown-MCPServer 404 is covered in step 7).
+step_catalog() {
+  log "Step 15: catalog completeness through the secured /v0 route"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}") kind_path want i
+  for kind_path in mcpservers skills prompts agents; do
+    http_get "${GW_REG_BASE}/${kind_path}?namespace=default" ${auth[@]+"${auth[@]}"}
+    expect_eq "GET /v0/${kind_path} list status" 200 "${RESP_STATUS}"
+  done
+  local want_mcp=("gateway-fetch-mcp") want_skill=() want_prompt=() want_agent=("external-echo-agent")
+  for ((i = 1; i <= FLEET_MCP; i++)); do want_mcp+=("gateway-fetch-mcp-${i}"); done
+  for ((i = 1; i <= FLEET_SKILLS; i++)); do want_skill+=("fleet-skill-${i}"); done
+  for ((i = 1; i <= FLEET_PROMPTS; i++)); do want_prompt+=("fleet-prompt-${i}"); done
+  local want_mcp_json want_skill_json want_prompt_json want_agent_json
+  want_mcp_json="[$(printf '"%s",' "${want_mcp[@]}" | sed 's/,$//')]"
+  want_skill_json="[$(printf '"%s",' "${want_skill[@]}" | sed 's/,$//')]"
+  want_prompt_json="[$(printf '"%s",' "${want_prompt[@]}" | sed 's/,$//')]"
+  want_agent_json="[$(printf '"%s",' "${want_agent[@]}" | sed 's/,$//')]"
+  http_get "${GW_REG_BASE}/mcpservers?namespace=default" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the gateway and fleet MCP servers" "true" \
+    "$(jq -r --argjson want "${want_mcp_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/skills" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the fleet skills" "true" \
+    "$(jq -r --argjson want "${want_skill_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/prompts" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the fleet prompts" "true" \
+    "$(jq -r --argjson want "${want_prompt_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/agents" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the external agent record" "true" \
+    "$(jq -r --argjson want "${want_agent_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  for kind_path in skills prompts agents; do
+    http_get "${GW_REG_BASE}/${kind_path}/does-not-exist" ${auth[@]+"${auth[@]}"}
+    expect_eq "unknown /v0/${kind_path} entry returns 404" 404 "${RESP_STATUS}"
+  done
+}
+
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
 resolve_profile() {
   if [[ -n "${1:-}" ]]; then
@@ -517,6 +554,7 @@ main() {
   step_fleet_register
   step_fleet_invoke
   step_external_agent
+  step_catalog
   if [[ "${profile}" == "kagent" ]]; then
     # shellcheck source=../scripts/fleet.sh
     source "${REPO_ROOT}/scripts/fleet.sh"
@@ -528,3 +566,4 @@ main() {
 }
 
 main "$@"
+

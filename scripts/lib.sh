@@ -284,13 +284,18 @@ apply_external_agent() {
 }
 
 # --- Registry-owned deploy-to-runtime ---------------------------------------
-# The lab's ONE built image: a minimal A2A v0.3 echo agent (agents/registry-owned/) that conforms to
+# The lab's TWO built images: a minimal A2A v0.3 echo agent (agents/registry-owned/) that conforms to
 # what the agentregistry deploy flow generates — Agent Card at /.well-known/agent-card.json on port
-# 8080 (the readiness probe the registry injects) and JSON-RPC message/send. Built and pushed to a
-# local OCI registry so the registry's generated pods can pull it; the catalog Agent artifact and the
-# Deployment artifact are applied through the secured /v0 route by the E2E (they need a token).
+# 8080 (the readiness probe the registry injects) and JSON-RPC message/send — and a minimal
+# Streamable HTTP MCP server (agents/registry-owned-mcp/, official MCP Python SDK, pinned mcp<2)
+# exposing one `echo` tool on port 8000 at /mcp (the transport/path the registry maps onto the kagent
+# MCPServer CR's httpTransport). Both are built and pushed to a local OCI registry so the registry's
+# generated pods can pull them; the catalog artifacts and the Deployment artifacts are applied through
+# the secured /v0 route by the E2E (they need a token).
 OWNED_AGENT_DIR="agents/registry-owned"
 OWNED_AGENT_IMAGE="localhost:5001/agw-lab/registry-owned-agent:v0.2.0"
+OWNED_MCP_DIR="agents/registry-owned-mcp"
+OWNED_MCP_IMAGE="localhost:5001/agw-lab/registry-owned-mcp:v0.2.1"
 LOCAL_REGISTRY_CONTAINER="kind-registry"
 LOCAL_REGISTRY_PORT="5001"
 
@@ -328,6 +333,15 @@ build_push_owned_agent() {
     || die "building ${OWNED_AGENT_DIR} failed"
   docker push "${OWNED_AGENT_IMAGE}" >/dev/null \
     || die "pushing ${OWNED_AGENT_IMAGE} to the local registry failed"
+}
+
+# build_push_owned_mcp: build the lab's demo MCP server image and push it to the local registry.
+build_push_owned_mcp() {
+  log "Building and pushing ${OWNED_MCP_IMAGE} (the lab's second built image)"
+  docker build -t "${OWNED_MCP_IMAGE}" "$(native_path "${REPO_ROOT}/${OWNED_MCP_DIR}")" >/dev/null \
+    || die "building ${OWNED_MCP_DIR} failed"
+  docker push "${OWNED_MCP_IMAGE}" >/dev/null \
+    || die "pushing ${OWNED_MCP_IMAGE} to the local registry failed"
 }
 
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }

@@ -120,9 +120,10 @@ install_kagent() {
 # the local OCI registry (with the node's containerd mirror) and the lab's one built image. The
 # catalog Agent and Deployment artifacts are applied through the secured /v0 route by the E2E.
 install_deploy_runtime() {
-  log "Preparing the local registry and the registry-owned agent image"
+  log "Preparing the local registry and the registry-owned agent and MCP server images"
   ensure_local_registry
   build_push_owned_agent
+  build_push_owned_mcp
 }
 
 # install_hosted_models: the optional hosted tier (OpenRouter free models). Skipped with a log when

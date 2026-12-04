@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-05
+
+### Added
+- Registry-owned MCP deploy-to-runtime: an `MCPServer` artifact with a **source package** (OCI origin,
+  `transport: {type: http, port: 8000, path: /mcp}` — the registry validates `transport.type` as
+  `stdio` or `http`) plus a `Deployment` artifact targeting it; the registry's operator creates a
+  kagent `MCPServer` CR (`transportType: http`, `httpTransport.targetPort`) and the pod in the
+  `agentregistry` namespace. `GET /v0/deployments` now lists both registry-owned targets
+  (`Agent` and `MCPServer`).
+- The lab's second built image: `agents/registry-owned-mcp/` — a minimal Streamable HTTP MCP server
+  (official MCP Python SDK FastMCP, `mcp<2` pinned after the SDK's 2.x `FastMCP`→`MCPServer` rename)
+  exposing one `echo` tool on port 8000 at `/mcp`. (The pinned website-fetcher image is SSE-only and
+  incompatible with kagent's `httpTransport` — discovered live.)
+- Kagent E2E step r extension: artifacts applied, the registry-created rollout completes, both
+  deployment targets listed, and a real MCP session runs against the deployed server (initialize with
+  session header, `tools/list` shows `echo`, `tools/call echo` echoes back).
+- E2E step 15 — catalog completeness through the secured `/v0` route: all four list endpoints answer
+  (`?namespace=default` is required; without it the registry returns a truncated view), every fleet
+  artifact is present (wanted lists built from the random fleet counts), the external agent record is
+  listed, and unknown skills/prompts/agents return 404.
+- Kagent E2E step e: gateway access-log evidence now also covers the model-fleet route
+  (`/models/qwen2.5-0.5b`).
+- Verified on the live cluster: `e2e.sh kagent` **210 checks** and `e2e.sh core` 142 checks, exit 0.
+
 ## [0.11.0] - 2026-12-04
 
 ### Added

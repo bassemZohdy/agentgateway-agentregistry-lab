@@ -176,12 +176,15 @@ step_kagent_a2a() {
 }
 
 # step_kagent_gateway_evidence: the gateway access log shows both LLM paths: /v1/chat/completions (step b)
-# and /api/chat (the kagent agent's Ollama provider, step d).
+# and /api/chat (the kagent agent's Ollama provider, step d), plus the model-fleet route of the default
+# model (step m) — evidence that agentgateway served every LLM path in the lab.
 step_kagent_gateway_evidence() {
-  log "Kagent step e: gateway logs show LLM traffic on /v1/chat/completions and /api/chat"
+  log "Kagent step e: gateway logs show LLM traffic on /v1/chat/completions, /api/chat and /models/"
   local logs path hits
   logs="$(kc -n "${AGW_NS}" logs "deploy/${AGW_PROXY_DEPLOY}" --tail=5000)"
-  for path in /v1/chat/completions /api/chat; do
+  local first_slug
+  first_slug="$(model_slug "${LLM_MODEL}")"
+  for path in "/v1/chat/completions" "/api/chat" "/models/${first_slug}"; do
     hits="$(grep -cE "http\.path=${path}([[:space:]]|\$)" <<<"${logs}" || true)"
     if (( hits > 0 )); then pass "agentgateway-proxy logged ${hits} request(s) to ${path}"; else fail "no ${path} request in agentgateway-proxy logs"; fi
   done
@@ -249,7 +252,6 @@ EOF
   http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/deployment.yaml" ${auth[@]+"${auth[@]}"}
   expect_eq "registry-owned deployment artifact apply status" 200 "${RESP_STATUS}"
   expect_apply_ok "registry-owned deployment artifact apply result" "${RESP_BODY}"
-  rm -rf "${tmp}"
   rollout_ok "${AR_NS}" "registry-owned-agent-latest-registry-owned-a" "${KAGENT_ROLLOUT_TIMEOUT}"
   pass "the registry deployed its agent pod into the agentregistry namespace"
   http_get "${GW_REG_BASE}/deployments?limit=50" -H "Authorization: Bearer ${AGENT_TOKEN}"
@@ -266,6 +268,75 @@ EOF
   else
     fail "the deployed agent did not answer: ${RESP_BODY:0:200}"
   fi
+
+  # Registry-owned MCP server deployment: an MCPServer artifact with a source package (the lab's
+  # Streamable HTTP echo image) and a Deployment artifact targeting it. transport.type must be
+  # "stdio" or "http" (registry validation) and carries the port and path of the MCP endpoint.
+  build_push_owned_mcp
+  cat > "${tmp}/mcp.yaml" <<EOF
+apiVersion: ar.dev/v1alpha1
+kind: MCPServer
+metadata:
+  name: registry-owned-mcp
+spec:
+  description: Registry-owned MCP server deployed by agentregistry (streamable HTTP echo)
+  source:
+    package:
+      origin:
+        type: oci
+        identifier: ${OWNED_MCP_IMAGE}
+        oci:
+          serverName: registry-owned-mcp
+      transport:
+        type: http
+        port: 8000
+        path: /mcp
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/mcp.yaml" ${auth[@]+"${auth[@]}"}
+  expect_eq "registry-owned MCP server artifact apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "registry-owned MCP server artifact apply result" "${RESP_BODY}"
+  cat > "${tmp}/mcp-deployment.yaml" <<EOF
+apiVersion: ar.dev/v1alpha1
+kind: Deployment
+metadata:
+  name: registry-owned-mcp
+spec:
+  env:
+    KAGENT_NAMESPACE: ${AR_NS}
+  runtimeRef:
+    kind: Runtime
+    name: kubernetes-default
+  targetRef:
+    kind: MCPServer
+    name: registry-owned-mcp
+    tag: latest
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/mcp-deployment.yaml" ${auth[@]+"${auth[@]}"}
+  expect_eq "registry-owned MCP deployment artifact apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "registry-owned MCP deployment artifact apply result" "${RESP_BODY}"
+  rollout_ok "${AR_NS}" "registry-owned-mcp-registry-owned-m" "${KAGENT_ROLLOUT_TIMEOUT}"
+  pass "the registry deployed its MCP server pod into the agentregistry namespace"
+  http_get "${GW_REG_BASE}/deployments?limit=50" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "GET /v0/deployments lists both registry-owned targets" "Agent,MCPServer" \
+    "$(jq -r '[.items[]?.spec.targetRef.kind | select(. == "Agent" or . == "MCPServer")] | unique | sort | join(",")' <<<"${RESP_BODY}")"
+  local owned_mcp="http://registry-owned-mcp-registry-owned-m.${AR_NS}.svc.cluster.local:8000/mcp"
+  MCP_SESSION=""
+  mcp_post "${owned_mcp}" "$(mcp_initialize_body)"
+  expect_eq "MCP initialize on the deployed MCP server status" 200 "${RESP_STATUS}"
+  MCP_SESSION="$(awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' <<<"${RESP_HEADERS}")"
+  expect_nonempty "MCP session header returned by the deployed MCP server" "${MCP_SESSION}"
+  mcp_post "${owned_mcp}" '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+  expect_eq "tool 'echo' is listed by the deployed MCP server" "echo" \
+    "$(json_of "${RESP_BODY}" | jq -r '[.result.tools[]?.name | select(. == "echo")] | first // empty')"
+  mcp_post "${owned_mcp}" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello registry"}}}'
+  expect_eq "tools/call echo status on the deployed MCP server" 200 "${RESP_STATUS}"
+  if [[ "$(json_of "${RESP_BODY}")" == *"registry-owned mcp echo: hello registry"* ]]; then
+    pass "the deployed MCP server echoed the tool call"
+  else
+    fail "the deployed MCP server did not echo: ${RESP_BODY:0:200}"
+  fi
+  MCP_SESSION=""
+  rm -rf "${tmp}"
 }
 
 # step_hosted_models: the optional hosted tier. Skipped entirely when OPENROUTER_API_KEY is not set.

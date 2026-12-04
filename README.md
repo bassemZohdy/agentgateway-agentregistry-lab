@@ -34,6 +34,7 @@ Plan ~74% · 2026-12-04
 - External A2A agent through the governed gateway route + catalog record (M · built · 2026-12-04)
 - Registry deploy-to-runtime: registry-owned agent deployed by agentregistry (L · built · 2026-12-04)
 - kagent with a hosted LLM (OpenRouter free tier, optional key) (S · built · 2026-12-04)
+- Registry-owned MCP deploy-to-runtime (M · built · 2026-12-05)
 - CI on a Linux runner (M · planned · 2026-12-04)
 
 ## Architecture
@@ -420,9 +421,9 @@ scripts/down.sh                         delete the cluster
   at run time. Without it the lab passes identically. The hosted tier covers one demo agent; paid
   models, per-agent model selection and agentregistry model artifacts (`provider: bedrock` only in
   OSS 0.4.0) are not built.
-- **agentregistry deploy-to-runtime** for MCP servers: the registry-owned deployment covers an Agent
-  with an image; source-package MCP server deploys are not built (all lab MCP entries are remote
-  URLs, which are correctly non-deployable).
+- **agentregistry deploy-to-runtime** for MCP servers is now built for **source-package** MCP servers
+  (the registry-owned MCP scenario); the three lab MCP entries are remote URLs, which are correctly
+  non-deployable (their Deploy buttons stay disabled by design).
 - Authentication on the open `/mcp` route (kept open on purpose, for the registry and kagent), and on `/v1`
   (a deliberate choice, see [Gateway policies on the LLM route `/v1`](#gateway-policies-on-the-llm-route-v1)).
   `/api` has no policy. Token budgets on `/v1`, per-tool authorization (CEL on `mcp.tool`), per-caller rate limits
