@@ -8,7 +8,8 @@ State of the lab at **v0.5.0** (2026-12-03). Read this first, then `README.md` (
 A Kind cluster running **agentgateway** and **agentregistry** with an automated E2E scenario, in two profiles:
 
 - `core`: agentgateway + agentregistry + Keycloak + a demo MCP server, plus the demo fleet's MCP
-  servers and skills (a random 2–5 instances of each, registered through the secured `/v0` route). No LLM.
+  servers, skills and prompts (a random 2–5 instances of each, registered through the secured `/v0`
+  route), and the external A2A agent archetype behind a governed gateway route. No LLM.
 - `kagent`: core plus in-cluster Ollama (`qwen2.5:0.5b`, no API key, no outside subscription), LLM routes and
   policies, kagent, and the fleet agents wired to the fleet MCPs.
 
@@ -18,8 +19,8 @@ Everything runs from `scripts/` with `up.sh`, `e2e.sh` and `down.sh`, each takin
 
 ```bash
 scripts/up.sh core        # or: kagent. Idempotent; safe to re-run.
-scripts/e2e.sh core       # last known: 114 checks with the current fleet (2 MCPs, 4 skills, 3 prompts), exit 0
-scripts/e2e.sh kagent     # last known: 143 checks (core + 2 fleet agents), exit 0
+scripts/e2e.sh core       # last known: 131 checks with the current fleet (2 MCPs, 4 skills, 3 prompts) + external agent, exit 0
+scripts/e2e.sh kagent     # last known: 160 checks (core + 2 fleet agents), exit 0
 scripts/down.sh           # deletes the cluster
 ```
 
@@ -37,6 +38,8 @@ scripts/down.sh           # deletes the cluster
 | `scripts/fleet.sh` | Demo fleet: random 2–5 instances each of MCP servers (core), skills and prompts (core, catalog-only) and agents (kagent side); counts persisted in ConfigMap `fleet-counts` (ns demo) |
 | `scripts/up.sh`, `e2e.sh`, `down.sh` | Install, verify, tear down |
 | `manifests/gateway.yaml` | Gateway `agentgateway-proxy` (ClusterIP via `AgentgatewayParameters`) |
+| `manifests/registry/registry-route.yaml` | Secured `/v0` registry route (JWT, role, rate limit) |
+| `manifests/external/` | External A2A agent archetype (unmanaged echo agent, governed `/a2a-external` route) |
 | `manifests/demo/` | Demo MCP server, backend, open `/mcp` route, secured `/mcp-secure` route and policies, registry entry, `e2e-client` curl pod |
 | `manifests/keycloak/` | Keycloak 26.8.2 (dev mode) and the realm template |
 | `profiles/kagent/` | Ollama, LLM route and policies, kagent resources, kagent Helm values, kagent-only E2E steps |
@@ -67,6 +70,9 @@ registry**), Keycloak 26.8.2, Ollama 0.40.19, Kind node v1.37.0. Images are pinn
 - **The demo fleet counts are random once** (2–5 per type), persisted in ConfigMap `fleet-counts`; delete it
   to re-roll. Skills are metadata-only catalog entries; registry `Agent` artifacts are not registered for the
   fleet (they need a built image or git source).
+- **Agent archetypes**: internal agents = kagent CRs (platform-owned runtime); external agents = unmanaged
+  A2A workloads behind a governed gateway route, registered in the catalog as a source-less `Agent`
+  metadata record (the registry does not deploy or own them; card import is a TODO).
 - **LLM route `/v1` and `/api`**: kagent 0.10.7's Ollama provider calls Ollama's native `/api/chat`, so both are routed.
   `llm-v1-promptguard` (regex reject, 403) and `llm-v1-ratelimit` (5 req/s, burst 5) apply to `/v1` only.
 - **JWKS is fetched through the policy `url` field**, not a `backendRef`, because a cross-namespace backendRef would need
@@ -88,8 +94,8 @@ registry**), Keycloak 26.8.2, Ollama 0.40.19, Kind node v1.37.0. Images are pinn
 
 ## Verified vs not verified
 
-Verified on the live cluster by running it: `e2e.sh core` (63 base checks plus the fleet, exit 0) and
-`e2e.sh kagent` (exit 0, with and without the fleet); the `/mcp-secure` and `registry-v0` policies
+Verified on the live cluster by running it: `e2e.sh core` (131 checks with the current fleet, exit 0) and
+`e2e.sh kagent` (160 checks, exit 0); the `/mcp-secure`, `registry-v0` and `a2a-external` policies
 Accepted and Attached; a scan of the repo for the generated secrets found nothing.
 
 Not verified: a clean kagent bring-up from an empty image cache; shellcheck (not installed); tool calling by

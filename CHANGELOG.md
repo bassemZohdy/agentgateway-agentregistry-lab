@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-04
+
+### Added
+- External agent archetype (`manifests/external/external-agent.yaml`, namespace `external`): the upstream
+  A2A echo agent (`gcr.io/solo-public/docs/test-a2a-agent`, pinned by index digest), not managed by
+  kagent or agentregistry — the "already running, externally hosted" agent type. `AgentgatewayBackend`
+  (a2a type) + `HTTPRoute a2a-external` (`URLRewrite` to the agent's root path) expose it at
+  `/a2a-external` behind the same governed pattern as every other route: `a2a-external-jwt` (Strict,
+  Keycloak), `a2a-external-authz` (role `mcp-user`) and `a2a-external-ratelimit` (5 requests per
+  second, burst 5). agentgateway rewrites the Agent Card's `url` field, so the agent is discovered
+  through the gateway. Source: agentgateway A2A docs (Kubernetes, 1.8.x). Verified on the live
+  cluster: `e2e.sh core` 131 checks and `e2e.sh kagent` 160 checks, both exit 0.
+- E2E step 14: route and policy acceptance, agent card `401`/`403`/`200`, the card `url` rewritten to
+  the gateway route, an A2A `tasks/send` round trip through the gateway (the demo agent speaks A2A
+  v0.2; its reply embeds the request text), and the catalog registration of the external agent.
+- External agent catalog registration: agentregistry 0.4.0 accepts a **source-less `Agent` apply**
+  (metadata record, namespace `default`) — `external-echo-agent` appears in the Agents view even
+  though the registry neither deploys nor owns it. Registered and read back through the secured
+  `/v0` route in the E2E. (An earlier README statement that a catalog Agent needs an image or git
+  source was wrong for the metadata-only case; corrected.)
+
+### Changed
+- `up.sh` applies the external agent in the core path (no kagent needed). Core E2E gains step 14.
+- `lib.sh` pins `A2A_TEST_IMAGE` and renders `@A2A_TEST_IMAGE@`; new `apply_external_agent` helper.
+
 ## [0.7.0] - 2026-12-03
 
 ### Added

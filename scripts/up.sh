@@ -67,6 +67,8 @@ install_agentregistry() {
   rollout_ok "${AR_NS}" "${AR_PG_DEPLOY}"
   log "Applying the secured /v0 registry route through the gateway"
   apply_registry_route
+  log "Applying the external A2A agent (namespace external, governed gateway route)"
+  apply_external_agent
 }
 
 # install_keycloak: deploy Keycloak in dev mode (realm imported at start), the OIDC issuer for /mcp-secure.

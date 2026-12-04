@@ -65,6 +65,15 @@ LAB_AGENT_CLIENT="lab-agent"                     # client_credentials client wit
 LAB_GUEST_CLIENT="lab-guest"                     # client_credentials client WITHOUT the mcp-user role
 KEYCLOAK_ROLLOUT_TIMEOUT="600s"
 
+# --- External A2A agent (the "external agent" archetype) --------------------
+# The docs demo echo agent (an A2A server outside the lab's control plane). Upstream moving tag :latest
+# resolved to this multi-arch index digest (docker buildx imagetools inspect).
+A2A_TEST_IMAGE="gcr.io/solo-public/docs/test-a2a-agent:latest@sha256:8417d98c7fe49ca8385c8e2b0f274e0c87f0b71e72ceabd5277d7ea42109700a"
+A2A_NS="external"
+A2A_DEPLOY="external-echo-agent"
+A2A_ROUTE="a2a-external"
+A2A_PATH="/a2a-external"
+
 # --- kagent profile (Ollama + kagent; no API keys) ---------------------------
 # Ollama image pinned by tag and digest (docker buildx imagetools inspect ollama/ollama:0.40.19).
 OLLAMA_IMAGE="ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4"
@@ -115,6 +124,7 @@ hc() { helm --kube-context "${KUBE_CONTEXT}" "$@"; }
 render() {
   sed -e "s|@DEMO_MCP_IMAGE@|${DEMO_MCP_IMAGE}|g" \
       -e "s|@CURL_IMAGE@|${CURL_IMAGE}|g" \
+      -e "s|@A2A_TEST_IMAGE@|${A2A_TEST_IMAGE}|g" \
       -e "s|@OLLAMA_IMAGE@|${OLLAMA_IMAGE}|g" \
       -e "s|@LLM_MODEL@|${LLM_MODEL}|g" \
       -e "s|@LLM_GUARD_TRIGGER@|${LLM_GUARD_TRIGGER}|g" \
@@ -232,6 +242,12 @@ apply_llm_policies() {
 # e2e.sh, so e2e.sh also works on a cluster brought up by an earlier version of up.sh.
 apply_registry_route() {
   apply_manifest manifests/registry/registry-route.yaml
+}
+
+# apply_external_agent: idempotently apply the external A2A agent (namespace external), its governed
+# gateway route and its JWT, role and rate-limit policies. Called by up.sh and e2e.sh.
+apply_external_agent() {
+  apply_manifest manifests/external/external-agent.yaml
 }
 
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }

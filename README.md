@@ -30,6 +30,7 @@ Plan ~69% · 2026-12-03
 - Demo fleet: random 2–5 kagent agents wired to the fleet MCPs (M · built · 2026-12-03)
 - Demo fleet: random 2–5 skills registered in the catalog (S · built · 2026-12-03)
 - Demo fleet: random 2–5 prompts registered in the catalog (S · built · 2026-12-04)
+- External A2A agent through the governed gateway route + catalog record (M · built · 2026-12-04)
 - CI on a Linux runner (M · planned · 2026-12-03)
 - kagent with a hosted LLM (S · planned · 2026-12-03)
 - Registry deploy-to-runtime (L · planned · 2026-12-03)
@@ -92,6 +93,21 @@ Decisions:
 
 The E2E registers and discovers the catalog entry through this route (a token on every call), and
 proves the negative cases (`401` without a token, `403` for the roleless `lab-guest` token).
+
+## Agent archetypes: internal and external
+
+The lab demonstrates both agent archetypes (the distinction WSO2 Agent Manager makes explicit as
+Platform-Hosted vs Externally-Hosted):
+
+| Archetype | In this lab | Registered in agentregistry? |
+|---|---|---|
+| **Internal** (the platform owns the runtime) | kagent `Agent` CRs (`lab-agent` plus the fleet agents): declarative, model `lab-model` via the gateway `/api`, tools via the gateway MCP routes, invoked over A2A. The platform (kagent) builds, runs and reconciles them. | No — a kagent CR is not a catalog artifact. Registry `Agent` artifacts would need an image or git source to be deployable (see [Demo fleet](#demo-fleet)). |
+| **External** (already running, governed as a record) | `external-echo-agent` (`manifests/external/external-agent.yaml`): an A2A echo agent in namespace `external` that neither kagent nor the registry manage. `AgentgatewayBackend` (a2a type) + `HTTPRoute /a2a-external` (URLRewrite to the agent's root) put it behind the same governed door as everything else: Keycloak JWT (`lab-agent`, role `mcp-user`), rate limit. agentgateway rewrites the Agent Card's `url` field, so discovery happens through the gateway (`/a2a-external/.well-known/agent.json`), not at the agent's own address. | Yes, as a metadata record: OSS 0.4.0 accepts a source-less `Agent` apply (`external-echo-agent`, namespace `default`). The registry neither deploys nor owns it. An Agent Card import (registering by card URL) is still not supported — see `TODO.md`. |
+
+The E2E (step 14) proves the external path: route and policies accepted, `401` without a token, `403`
+for the roleless client, the card served with its `url` rewritten to the gateway route, an A2A
+`tasks/send` round trip through the gateway, and the catalog record applied and read back through the
+secured `/v0` route.
 
 ## Demo fleet
 
@@ -274,6 +290,10 @@ size):
     through the same route.
 13. Fleet sessions: a full MCP session (initialize, tools/list with `fetch`, tools/call fetch) on every
     fleet route.
+14. External agent: the A2A echo agent's route and policies are `Accepted`/`Attached`; the agent card
+    returns `401` without a token, `403` for `lab-guest`, and `200` for `lab-agent` with its `url`
+    rewritten to the gateway route; an A2A `tasks/send` round trip echoes a marker back; the source-less
+    catalog `Agent` record is applied and read back through the secured `/v0` route.
 
 Kagent profile (`profiles/kagent/e2e.sh`, 25 base checks plus 2 per fleet agent; the fleet agents are
 applied here, after the core steps):
@@ -366,6 +386,7 @@ manifests/demo/mcp-secure.yaml          secured route /mcp-secure and its three 
 manifests/keycloak/keycloak.yaml        Keycloak namespace, Service and Deployment (dev mode, all profiles)
 manifests/keycloak/lab-realm.template.json  realm lab: clients lab-agent and lab-guest, role mcp-user (secrets rendered at run time)
 manifests/registry/registry-route.yaml  secured /v0 registry route (HTTPRoute + JWT, role and rate-limit policies, ns agentregistry)
+manifests/external/external-agent.yaml  external A2A agent archetype (unmanaged echo agent, governed /a2a-external route, ns external)
 profiles/kagent/manifests/              Ollama, LLM routes, kagent ModelConfig/RemoteMCPServer/Agent
 profiles/kagent/manifests/llm-policies.yaml  prompt guard and request limit on the /v1 route (namespace llm)
 profiles/kagent/helm/kagent-values.yaml kagent chart overrides (demo agents and Grafana MCP disabled)

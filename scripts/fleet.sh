@@ -22,8 +22,10 @@
 #   PROMPT fleet-prompt-<i>  a catalog Prompt entry (spec.content + description, the shape the arctl
 #                            prompt scaffold publishes). Part of the CORE profile (catalog only).
 #
-# Registry Agent artifacts are deliberately NOT registered for the fleet agents: a catalog Agent needs
-# a built OCI image (or git source), which the lab does not build (see README "Not included").
+# Registry `Agent` artifacts are deliberately NOT registered for the fleet agents: the fleet agents
+# are kagent CRs (platform-owned), and a *deployable* catalog Agent needs a built OCI image or git
+# source, which the lab does not build. A source-less catalog Agent record (metadata only, as the
+# external agent demonstrates) is possible but not deployable — see README "Agent archetypes".
 #
 # The counts are chosen randomly once and persisted in ConfigMap fleet-counts (namespace demo), so
 # re-runs of up.sh/e2e.sh reconcile to the same fleet instead of drifting to new random sizes.

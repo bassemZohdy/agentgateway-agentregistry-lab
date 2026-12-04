@@ -429,6 +429,65 @@ step_fleet_invoke() {
   done
 }
 
+# step_external_agent: the external A2A agent (namespace external, not managed by kagent or the
+# registry) behind the governed gateway route. The three policies are accepted and attached; the agent
+# card is served with its url rewritten to the gateway; a fresh token runs an A2A tasks/send round trip
+# that echoes a unique marker back through the gateway.
+step_external_agent() {
+  log "Step 14: external A2A agent through the gateway (JWT, role and rate-limit policies)"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute a2a-external Accepted=True" route_condition_true a2a-external Accepted "${A2A_NS}"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute a2a-external ResolvedRefs=True" route_condition_true a2a-external ResolvedRefs "${A2A_NS}"
+  pass "HTTPRoute ${A2A_NS}/a2a-external: Accepted=True and ResolvedRefs=True"
+  local policy
+  for policy in a2a-external-jwt a2a-external-authz a2a-external-ratelimit; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${A2A_NS}/${policy} Accepted=True" policy_condition_true "${policy}" Accepted "${A2A_NS}"
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${A2A_NS}/${policy} Attached=True" policy_condition_true "${policy}" Attached "${A2A_NS}"
+    pass "AgentgatewayPolicy ${A2A_NS}/${policy}: Accepted=True and Attached=True"
+  done
+  # Fresh tokens: the ones from step 2 may be near expiry on a slow run.
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  AGENT_TOKEN="${OIDC_TOKEN}"
+  fetch_token "${LAB_GUEST_CLIENT}" lab-guest-secret
+  GUEST_TOKEN="${OIDC_TOKEN}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json"
+  expect_eq "external agent card without a token returns 401" 401 "${RESP_STATUS}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json" -H "Authorization: Bearer ${GUEST_TOKEN}"
+  expect_eq "external agent card with lab-guest (no role) returns 403" 403 "${RESP_STATUS}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent card with lab-agent returns 200" 200 "${RESP_STATUS}"
+  expect_eq "agent card url is rewritten to the gateway route" "true" \
+    "$(jq -r --arg p "${GW_BASE}${A2A_PATH}" '(.url // "") | startswith($p)' <<<"${RESP_BODY}")"
+  local marker="agw-registry-e2e-marker"
+  local body='{"jsonrpc":"2.0","id":"1","method":"tasks/send","params":{"id":"1","message":{"role":"user","parts":[{"type":"text","text":"'"${marker}"'"}]}}}'
+  split_response "$(printf '%s' "${body}" | in_cluster -X POST \
+    -H "Authorization: Bearer ${AGENT_TOKEN}" -H 'Content-Type: application/json' \
+    --data-binary @- "${GW_BASE}${A2A_PATH}")"
+  expect_eq "A2A tasks/send status" 200 "${RESP_STATUS}"
+  if [[ "${RESP_BODY}" == *"${marker}"* ]]; then
+    pass "A2A tasks/send echoed the marker back through the gateway"
+  else
+    fail "A2A tasks/send did not echo the marker: ${RESP_BODY:0:200}"
+  fi
+  # Catalog registration: agentregistry 0.4.0 accepts a source-less Agent apply (metadata record).
+  # The registry neither deploys nor owns the external agent; the record exists for discovery.
+  local tmp
+  tmp="$(mktemp -d)"
+  cat > "${tmp}/agent.yaml" <<'EOF'
+apiVersion: ar.dev/v1alpha1
+kind: Agent
+metadata:
+  name: external-echo-agent
+spec:
+  description: External echo A2A agent, fronted by agentgateway
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/agent.yaml" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent catalog apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "external agent catalog apply result" "${RESP_BODY}"
+  http_get "${GW_BASE}/v0/agents/external-echo-agent" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent is registered in the catalog" 200 "${RESP_STATUS}"
+  rm -rf "${tmp}"
+}
+
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
 resolve_profile() {
   if [[ -n "${1:-}" ]]; then
@@ -457,6 +516,7 @@ main() {
   step_fleet_apply
   step_fleet_register
   step_fleet_invoke
+  step_external_agent
   if [[ "${profile}" == "kagent" ]]; then
     # shellcheck source=../scripts/fleet.sh
     source "${REPO_ROOT}/scripts/fleet.sh"
