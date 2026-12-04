@@ -21,7 +21,7 @@ Everything runs from `scripts/` with `up.sh`, `e2e.sh` and `down.sh`, each takin
 ```bash
 scripts/up.sh core        # or: kagent. Idempotent; safe to re-run.
 scripts/e2e.sh core       # last known: 131 checks with the current fleet (2 MCPs, 4 skills, 3 prompts) + external agent, exit 0
-scripts/e2e.sh kagent     # last known: 160 checks (core + 2 fleet agents), exit 0
+scripts/e2e.sh kagent     # last known: 187 checks (core + 2 fleet agents + registry-owned deploy), exit 0
 scripts/down.sh           # deletes the cluster
 ```
 
@@ -73,7 +73,10 @@ registry**), Keycloak 26.8.2, Ollama 0.40.19, Kind node v1.37.0. Images are pinn
   fleet (they need a built image or git source).
 - **Agent archetypes**: internal agents = kagent CRs (platform-owned runtime); external agents = unmanaged
   A2A workloads behind a governed gateway route, registered in the catalog as a source-less `Agent`
-  metadata record (the registry does not deploy or own them; card import is a TODO).
+  metadata record (the registry does not deploy or own them; card import is a TODO); registry-owned agents
+  = `Agent` + `Deployment` artifacts applied through the secured `/v0` route, whose image lives in a
+  local OCI registry (`kind-registry` container + containerd mirror patch, both managed by
+  `ensure_local_registry`; the ONE built image is `agents/registry-owned/`).
 - **LLM route `/v1` and `/api`**: kagent 0.10.7's Ollama provider calls Ollama's native `/api/chat`, so both are routed.
   `llm-v1-promptguard` (regex reject, 403) and `llm-v1-ratelimit` (5 req/s, burst 5) apply to `/v1` only.
 - **JWKS is fetched through the policy `url` field**, not a `backendRef`, because a cross-namespace backendRef would need
@@ -115,14 +118,15 @@ browser; the fleet on a fresh cluster (delete the ConfigMap and re-roll first ru
 ## Next steps (from `TODO.md`)
 
 Done since this file was written: the registry API `/v0` is behind the gateway and Keycloak (secured route
-`registry-v0`), and the demo fleet (random 2–5 MCP servers / skills in core, agents in the kagent profile) is
-registered through that secured route.
+`registry-v0`), the demo fleet (random 2–5 MCP servers / skills / prompts in core, agents and small CPU
+models in the kagent profile) is registered through that secured route, and registry-owned
+deploy-to-runtime is built (Agent + Deployment artifacts through the secured route; the registry's
+operator deploys the pod).
 
 In order of value: decide on `/mcp` JWT; per-tool CEL authorization and per-caller rate limits; token budgets
 on `/v1` that survive E2E re-runs; measure a clean kagent install; CI on a Linux runner (ask first); Keycloak
 with an external PostgreSQL and TLS; hosted-LLM kagent (needs the owner's API key); a larger local model for
-tool calling; registry deploy-to-runtime (the fleet does not use it; the registry `Deployment` kind would
-need `arctl` and built images); external databases.
+tool calling; external databases.
 
 ## Rules for the next agent
 

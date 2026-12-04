@@ -206,6 +206,68 @@ step_kagent_registry() {
     "$(kc -n "${KAGENT_NS}" get remotemcpserver "${KAGENT_MCP_SERVER}" -o jsonpath='{.spec.url}')"
 }
 
+# step_deploy_runtime: the registry-owned deploy-to-runtime scenario. Applies the catalog Agent
+# artifact (source.image pointing at the local-registry image built by up.sh) and the Deployment
+# artifact through the secured /v0 route, waits for the registry-created rollout in the agentregistry
+# namespace, reads the deployment back from /v0/deployments, and invokes the deployed agent over A2A.
+step_deploy_runtime() {
+  log "Kagent step r: registry-owned deploy-to-runtime (Agent + Deployment artifacts)"
+  ensure_local_registry
+  build_push_owned_agent
+  # A fresh token: the one from step 14 may be near expiry on a slow run.
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  AGENT_TOKEN="${OIDC_TOKEN}"
+  local tmp auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  tmp="$(mktemp -d)"
+  cat > "${tmp}/agent.yaml" <<EOF
+apiVersion: ar.dev/v1alpha1
+kind: Agent
+metadata:
+  name: registry-owned-agent
+spec:
+  source:
+    image: ${OWNED_AGENT_IMAGE}
+  description: Registry-owned echo A2A agent deployed by agentregistry
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/agent.yaml" ${auth[@]+"${auth[@]}"}
+  expect_eq "registry-owned agent artifact apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "registry-owned agent artifact apply result" "${RESP_BODY}"
+  cat > "${tmp}/deployment.yaml" <<EOF
+apiVersion: ar.dev/v1alpha1
+kind: Deployment
+metadata:
+  name: registry-owned-agent
+spec:
+  targetRef:
+    kind: Agent
+    name: registry-owned-agent
+    tag: latest
+  runtimeRef:
+    kind: Runtime
+    name: kubernetes-default
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/deployment.yaml" ${auth[@]+"${auth[@]}"}
+  expect_eq "registry-owned deployment artifact apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "registry-owned deployment artifact apply result" "${RESP_BODY}"
+  rm -rf "${tmp}"
+  rollout_ok "${AR_NS}" "registry-owned-agent-latest-registry-owned-a" "${KAGENT_ROLLOUT_TIMEOUT}"
+  pass "the registry deployed its agent pod into the agentregistry namespace"
+  http_get "${GW_REG_BASE}/deployments?limit=50" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "GET /v0/deployments lists the registry-owned deployment" "registry-owned-agent" \
+    "$(jq -r '[.items[]?.metadata.name | select(. == "registry-owned-agent")] | first // empty' <<<"${RESP_BODY}")"
+  expect_nonempty "the registry-owned deployment has runtime conditions" \
+    "$(jq -r '[.items[] | select(.metadata.name == "registry-owned-agent") | .status.conditions[]?.type] | first // empty' <<<"${RESP_BODY}")"
+  local svc="http://registry-owned-agent-latest-registry-owned-a.${AR_NS}.svc.cluster.local:8080"
+  split_response "$(printf '%s' '{"jsonrpc":"2.0","id":"1","method":"message/send","params":{"message":{"role":"user","messageId":"m1","kind":"message","parts":[{"kind":"text","text":"hello registry"}]}}}' \
+    | in_cluster -X POST -H 'Content-Type: application/json' --data-binary @- "${svc}/")"
+  expect_eq "A2A message/send to the deployed agent status" 200 "${RESP_STATUS}"
+  if [[ "${RESP_BODY}" == *"registry-owned echo: hello registry"* ]]; then
+    pass "the deployed agent answered over A2A"
+  else
+    fail "the deployed agent did not answer: ${RESP_BODY:0:200}"
+  fi
+}
+
 # kagent_steps: run the kagent checks in order. The fleet MCP servers and skills are already checked
 # by the core steps (11-13); this profile adds the fleet agents (the kagent side of the fleet).
 kagent_steps() {
@@ -219,6 +281,7 @@ kagent_steps() {
   step_kagent_gateway_evidence
   step_kagent_registry
   step_fleet_agents
+  step_deploy_runtime
 }
 
 # step_fleet_agents: every fleet agent is Ready and its RemoteMCPServer discovered the fetch tool.

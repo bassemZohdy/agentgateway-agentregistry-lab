@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-04
+
+### Added
+- Registry-owned deploy-to-runtime (the last planned item, now built): the registry's operator deploys
+  an agent pod into the connected `kubernetes-default` runtime, filling the registry UI's Deployments
+  view.
+  - The lab's one built image: `agents/registry-owned/` — a minimal A2A v0.3 echo agent conforming to
+    the contract the registry's deploy flow generates (Agent Card at `/.well-known/agent-card.json`
+    on port 8080, which is also the injected readiness probe path and port, plus JSON-RPC
+    `message/send`). Built and pushed to a **local OCI registry** by `up.sh` (`ensure_local_registry`:
+    a `kind-registry` container on the kind docker network published at `127.0.0.1:5001`, plus an
+    idempotent containerd mirror patch on the node — `scripts/kind-registry-patch.toml`, also carried
+    by `kind/cluster.yaml` for fresh clusters). The direct `kind load` path was not viable: the
+    kubelet pulled the node-loaded image despite `IfNotPresent`.
+  - The catalog `Agent` artifact (`source.image: localhost:5001/agw-lab/registry-owned-agent:v0.2.0`)
+    and the `Deployment` artifact (`runtimeRef: kubernetes-default`) are applied through the secured
+    `/v0` route (no `arctl` needed).
+  - Kagent E2E step r: artifacts applied, the registry-created rollout
+    `registry-owned-agent-latest-registry-owned-a` completes in the `agentregistry` namespace,
+    `GET /v0/deployments` lists the deployment with runtime conditions, and the deployed agent
+    answers A2A `message/send`.
+- Verified on the live cluster: `e2e.sh kagent` 187 checks, exit 0 (core unchanged at 131).
+
 ## [0.9.0] - 2026-12-04
 
 ### Added

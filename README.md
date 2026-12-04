@@ -12,7 +12,7 @@ generated on your machine when the lab starts and stored only in the cluster (se
 
 ## Features
 
-Plan ~69% · 2026-12-03
+Plan ~73% · 2026-12-04
 
 - Core bring-up, `scripts/up.sh` (M · built · 2026-12-03)
 - Core E2E: registry discovery, MCP through the gateway (M · built · 2026-12-03)
@@ -32,9 +32,9 @@ Plan ~69% · 2026-12-03
 - Demo fleet: random 2–5 prompts registered in the catalog (S · built · 2026-12-04)
 - Demo fleet: random 2–5 small CPU models served through `/models/` routes (M · built · 2026-12-04)
 - External A2A agent through the governed gateway route + catalog record (M · built · 2026-12-04)
-- CI on a Linux runner (M · planned · 2026-12-03)
-- kagent with a hosted LLM (S · planned · 2026-12-03)
-- Registry deploy-to-runtime (L · planned · 2026-12-03)
+- Registry deploy-to-runtime: registry-owned agent deployed by agentregistry (L · built · 2026-12-04)
+- CI on a Linux runner (M · planned · 2026-12-04)
+- kagent with a hosted LLM (S · planned · 2026-12-04)
 
 ## Architecture
 
@@ -104,6 +104,7 @@ Platform-Hosted vs Externally-Hosted):
 |---|---|---|
 | **Internal** (the platform owns the runtime) | kagent `Agent` CRs (`lab-agent` plus the fleet agents): declarative, model `lab-model` via the gateway `/api`, tools via the gateway MCP routes, invoked over A2A. The platform (kagent) builds, runs and reconciles them. | No — a kagent CR is not a catalog artifact. Registry `Agent` artifacts would need an image or git source to be deployable (see [Demo fleet](#demo-fleet)). |
 | **External** (already running, governed as a record) | `external-echo-agent` (`manifests/external/external-agent.yaml`): an A2A echo agent in namespace `external` that neither kagent nor the registry manage. `AgentgatewayBackend` (a2a type) + `HTTPRoute /a2a-external` (URLRewrite to the agent's root) put it behind the same governed door as everything else: Keycloak JWT (`lab-agent`, role `mcp-user`), rate limit. agentgateway rewrites the Agent Card's `url` field, so discovery happens through the gateway (`/a2a-external/.well-known/agent.json`), not at the agent's own address. | Yes, as a metadata record: OSS 0.4.0 accepts a source-less `Agent` apply (`external-echo-agent`, namespace `default`). The registry neither deploys nor owns it. An Agent Card import (registering by card URL) is still not supported — see `TODO.md`. |
+| **Registry-owned** (deployed by agentregistry into the connected runtime) | `registry-owned-agent` (`agents/registry-owned/`): the lab's one built image — a minimal A2A v0.3 echo agent conforming to the registry's deploy contract (Agent Card at `/.well-known/agent-card.json` on port 8080, the readiness probe the registry injects). Built and pushed to a local OCI registry (`kind-registry` container + a containerd mirror patch on the node, both managed by `scripts/lib.sh ensure_local_registry`); the `Agent` artifact (`source.image`) and the `Deployment` artifact (`runtimeRef: kubernetes-default`) are applied through the secured `/v0` route, and the registry's operator deploys the pod into the `agentregistry` namespace. E2E step r verifies the rollout, `GET /v0/deployments`, and an A2A round trip against the deployed agent. | Yes, fully: the registry owns the runtime (this is the `Deployment`-artifact flow that fills the registry UI's Deployments view). |
 
 The E2E (step 14) proves the external path: route and policies accepted, `401` without a token, `403`
 for the roleless client, the card served with its `url` rewritten to the gateway route, an A2A
@@ -302,7 +303,8 @@ size):
 14. External agent: the A2A echo agent's route and policies are `Accepted`/`Attached`; the agent card
     returns `401` without a token, `403` for `lab-guest`, and `200` for `lab-agent` with its `url`
     rewritten to the gateway route; an A2A `tasks/send` round trip echoes a marker back; the source-less
-    catalog `Agent` record is applied and read back through the secured `/v0` route.
+    catalog `Agent` record is applied and read back through the secured `/v0` route. (Kagent step r adds
+    the registry-owned deploy-to-runtime scenario — see [Agent archetypes](#agent-archetypes-internal-and-external).)
 
 Kagent profile (`profiles/kagent/e2e.sh`, 25 base checks plus 2 per fleet agent; the fleet agents are
 applied here, after the core steps):

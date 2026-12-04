@@ -250,6 +250,53 @@ apply_external_agent() {
   apply_manifest manifests/external/external-agent.yaml
 }
 
+# --- Registry-owned deploy-to-runtime ---------------------------------------
+# The lab's ONE built image: a minimal A2A v0.3 echo agent (agents/registry-owned/) that conforms to
+# what the agentregistry deploy flow generates — Agent Card at /.well-known/agent-card.json on port
+# 8080 (the readiness probe the registry injects) and JSON-RPC message/send. Built and pushed to a
+# local OCI registry so the registry's generated pods can pull it; the catalog Agent artifact and the
+# Deployment artifact are applied through the secured /v0 route by the E2E (they need a token).
+OWNED_AGENT_DIR="agents/registry-owned"
+OWNED_AGENT_IMAGE="localhost:5001/agw-lab/registry-owned-agent:v0.2.0"
+LOCAL_REGISTRY_CONTAINER="kind-registry"
+LOCAL_REGISTRY_PORT="5001"
+
+# ensure_local_registry: run a local OCI registry (registry:2) on the kind docker network, publish it
+# on the host at 127.0.0.1:${LOCAL_REGISTRY_PORT}, and make the node's containerd resolve image
+# references like localhost:${LOCAL_REGISTRY_PORT}/<repo> to it (idempotent config append, from
+# scripts/kind-registry-patch.toml, followed by a containerd restart). Docker is required.
+ensure_local_registry() {
+  local node
+  node="$(kubectl --context "${KUBE_CONTEXT}" get nodes -o jsonpath='{.items[0].metadata.name}')"
+  if ! docker inspect "${LOCAL_REGISTRY_CONTAINER}" >/dev/null 2>&1; then
+    log "Starting the local registry container ${LOCAL_REGISTRY_CONTAINER} (host port ${LOCAL_REGISTRY_PORT})"
+    docker run -d --restart=always --name "${LOCAL_REGISTRY_CONTAINER}" \
+      -p "127.0.0.1:${LOCAL_REGISTRY_PORT}:5000" registry:2 >/dev/null \
+      || die "starting the local registry container failed"
+  fi
+  docker network connect kind "${LOCAL_REGISTRY_CONTAINER}" >/dev/null 2>&1 || true
+  if ! docker exec "${node}" grep -q "${LOCAL_REGISTRY_PORT}" /etc/containerd/config.toml 2>/dev/null; then
+    log "Patching the node's containerd with the local-registry mirror and restarting containerd"
+    docker cp "$(native_path "${REPO_ROOT}/scripts/kind-registry-patch.toml")" "${node}:/root/kind-registry-patch.toml" \
+      || die "copying the containerd registry patch to the node failed"
+    docker exec "${node}" sh -c \
+      "cat /root/kind-registry-patch.toml >> /etc/containerd/config.toml && systemctl restart containerd" \
+      || die "patching the node's containerd failed"
+    poll 120 "node Ready after the containerd restart" \
+      bash -c "kubectl --context ${KUBE_CONTEXT} wait --for=condition=Ready node ${node} --timeout=5s"
+  fi
+}
+
+# build_push_owned_agent: build the lab's demo agent image and push it to the local registry.
+# Cached layers make re-runs fast.
+build_push_owned_agent() {
+  log "Building and pushing ${OWNED_AGENT_IMAGE} (the lab's one built image)"
+  docker build -t "${OWNED_AGENT_IMAGE}" "$(native_path "${REPO_ROOT}/${OWNED_AGENT_DIR}")" >/dev/null \
+    || die "building ${OWNED_AGENT_DIR} failed"
+  docker push "${OWNED_AGENT_IMAGE}" >/dev/null \
+    || die "pushing ${OWNED_AGENT_IMAGE} to the local registry failed"
+}
+
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }
 
 # parse_profile <name>: print the profile name when valid (core or kagent); default core.

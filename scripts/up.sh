@@ -116,6 +116,15 @@ install_kagent() {
   rollout_ok "${KAGENT_NS}" "${KAGENT_AGENT}" "${KAGENT_ROLLOUT_TIMEOUT}"
 }
 
+# install_deploy_runtime: host-side preparation for the registry-owned deploy-to-runtime scenario —
+# the local OCI registry (with the node's containerd mirror) and the lab's one built image. The
+# catalog Agent and Deployment artifacts are applied through the secured /v0 route by the E2E.
+install_deploy_runtime() {
+  log "Preparing the local registry and the registry-owned agent image"
+  ensure_local_registry
+  build_push_owned_agent
+}
+
 # summary: print the endpoints a user needs next.
 summary() {
   log "Cluster ${CLUSTER_NAME} is ready (context ${KUBE_CONTEXT}, profile ${PROFILE})"
@@ -139,6 +148,7 @@ main() {
   if [[ "${PROFILE}" == "kagent" ]]; then
     install_llm
     install_kagent
+    install_deploy_runtime
     log "Applying the demo fleet agents (the kagent side of the fleet)"
     apply_fleet_agents
   fi
