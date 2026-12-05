@@ -6,3 +6,4 @@
 kubeconfig*
 *.kubeconfig
 *.log
+config-view.html
