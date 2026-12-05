@@ -1,0 +1,6 @@
+# Local registry mirror for the kind node's containerd: image references like
+# localhost:5001/<repo> resolve to the kind-registry container (on the kind docker network).
+# scripts/lib.sh ensure_local_registry appends this to /etc/containerd/config.toml (idempotent)
+# and restarts containerd. kind/cluster.yaml carries the same patch for fresh clusters.
+[plugins."io.containerd.grpc.v1.cri".registry.mirrors."localhost:5001"]
+  endpoint = ["http://kind-registry:5000"]

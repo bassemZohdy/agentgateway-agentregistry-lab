@@ -1,0 +1,148 @@
+# External agent archetype: an A2A agent that runs OUTSIDE the lab's control plane — not registered by
+# agentregistry, not managed by kagent. The gateway is its governed front door: the AgentgatewayBackend
+# a2a type speaks the A2A protocol, the HTTPRoute exposes it under /a2a-external (URL-rewritten to the
+# agent's root path), and the same Keycloak JWT + role + rate-limit policy pattern as /mcp-secure
+# governs it. agentgateway rewrites the Agent Card's url field so clients discover the agent through
+# the gateway, not at its own address.
+# @A2A_TEST_IMAGE@, @KEYCLOAK_ISSUER@, @KEYCLOAK_JWKS_URL@, @MCP_AUDIENCE@ and @MCP_ROLE@ are rendered
+# from scripts/lib.sh.
+# Sources:
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/agent/a2a (a2a backend, URLRewrite,
+#   agent card rewriting at /.well-known/agent.json and /.well-known/agent-card.json for A2A v0.3.0+)
+#   https://agentgateway.dev/docs/kubernetes/latest/reference/api-kubespec/policies.md
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: external
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: external-echo-agent
+  namespace: external
+  labels:
+    app: external-echo-agent
+spec:
+  selector:
+    matchLabels:
+      app: external-echo-agent
+  template:
+    metadata:
+      labels:
+        app: external-echo-agent
+    spec:
+      containers:
+        - name: external-echo-agent
+          image: @A2A_TEST_IMAGE@
+          ports:
+            - containerPort: 9090
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: external-echo-agent
+  namespace: external
+  labels:
+    app: external-echo-agent
+spec:
+  selector:
+    app: external-echo-agent
+  type: ClusterIP
+  ports:
+    - protocol: TCP
+      port: 9090
+      targetPort: 9090
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: a2a-external
+  namespace: external
+spec:
+  a2a:
+    host: external-echo-agent.external.svc.cluster.local
+    port: 9090
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: a2a-external
+  namespace: external
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /a2a-external
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: a2a-external
+          group: agentgateway.dev
+          kind: AgentgatewayBackend
+---
+# Authentication: "Authorization: Bearer <JWT>". Strict: a missing, malformed or untrusted token gets 401.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: a2a-external-jwt
+  namespace: external
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: a2a-external
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      providers:
+        - issuer: @KEYCLOAK_ISSUER@
+          audiences:
+            - @MCP_AUDIENCE@
+          jwks:
+            remote:
+              url: @KEYCLOAK_JWKS_URL@
+              cacheDuration: 5m
+---
+# Authorization: only a valid token whose realm roles include mcp-user may reach the external agent.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: a2a-external-authz
+  namespace: external
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: a2a-external
+  traffic:
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - 'jwt.realm_access.roles.exists(r, r == "@MCP_ROLE@")'
+---
+# Local (per proxy) rate limit: 5 requests per second, bucket of 5 + 5 burst.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: a2a-external-ratelimit
+  namespace: external
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: a2a-external
+  traffic:
+    rateLimit:
+      local:
+        - requests: 5
+          unit: Seconds
+          burst: 5

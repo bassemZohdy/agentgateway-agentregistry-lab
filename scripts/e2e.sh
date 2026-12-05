@@ -6,9 +6,14 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# Demo fleet: MCP servers and skills are checked by the core E2E; agents by the kagent profile.
+# shellcheck source=fleet.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fleet.sh"
 
 REG_BASE="http://${AR_SVC}.${AR_NS}.svc.cluster.local:${AR_HTTP_PORT}"
 GW_BASE="http://${AGW_PROXY_SVC}.${AGW_NS}.svc.cluster.local"
+GW_REG_BASE="${GW_BASE}/v0"      # the registry API through the gateway (secured registry-v0 route)
+REG_ROUTE_NS="${AR_NS}"          # the registry route and its policies live in the agentregistry namespace
 MCP_PROTOCOL_VERSION="2025-06-18"
 CHECKS=0
 MCP_URL=""
@@ -82,14 +87,21 @@ json_of() {
   fi
 }
 
-# http_get <url>: GET from inside the cluster into RESP_* variables.
+# http_get <url> [curl args...]: GET from inside the cluster into RESP_* variables.
+# Extra curl arguments (for example an Authorization header) are passed through.
 http_get() {
-  split_response "$(in_cluster "$1" < /dev/null)"
+  local url="$1"
+  shift
+  local extra=("$@")
+  split_response "$(in_cluster ${extra[@]+"${extra[@]}"} "$url" < /dev/null)"
 }
 
-# http_post_yaml <url> <file>: POST a YAML file from inside the cluster into RESP_* variables.
+# http_post_yaml <url> <file> [curl args...]: POST a YAML file from inside the cluster into RESP_* variables.
 http_post_yaml() {
-  split_response "$(in_cluster -X POST -H 'Content-Type: application/yaml' --data-binary @- "$1" < "$2")"
+  local url="$1" file="$2"
+  shift 2
+  local extra=("$@")
+  split_response "$(in_cluster ${extra[@]+"${extra[@]}"} -X POST -H 'Content-Type: application/yaml' --data-binary @- "$url" < "$file")"
 }
 
 # mcp_post <url> <json> [curl header args...]: POST one JSON-RPC message with the current session, into RESP_*.
@@ -111,9 +123,10 @@ mcp_initialize_body() {
   printf '%s' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"'"${MCP_PROTOCOL_VERSION}"'","capabilities":{},"clientInfo":{"name":"agw-registry-e2e","version":"0.1.0"}}}'
 }
 
-# route_condition_true <route> <type>: succeed when the HTTPRoute parent has the condition with status True.
+# route_condition_true <route> <type> [namespace]: succeed when the HTTPRoute parent has the condition with
+# status True. The namespace defaults to the demo namespace (the MCP routes).
 route_condition_true() {
-  kc -n "${DEMO_NS}" get httproute "$1" -o json \
+  kc -n "${3:-${DEMO_NS}}" get httproute "$1" -o json \
     | jq -e --arg t "$2" '[.status.parents[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
@@ -124,8 +137,8 @@ policy_condition_true() {
     | jq -e --arg t "$2" '[.status.ancestors[]?.conditions[]? | select(.type == $t and .status == "True")] | length > 0' >/dev/null
 }
 
-# step_preflight: rollouts, Keycloak (idempotent apply), demo workload (open and secured routes, policies), and route
-# acceptance.
+# step_preflight: rollouts, Keycloak (idempotent apply), demo workload (open and secured routes, policies),
+# the secured registry route, and route acceptance.
 step_preflight() {
   log "Step 1: preflight"
   rollout_ok "${AGW_NS}" "${AGW_CONTROLLER_DEPLOY}"
@@ -135,39 +148,54 @@ step_preflight() {
   rollout_ok "${KEYCLOAK_NS}" "${KEYCLOAK_DEPLOY}" "${KEYCLOAK_ROLLOUT_TIMEOUT}"
   pass "Keycloak deployment ${KEYCLOAK_NS}/${KEYCLOAK_DEPLOY} is ready"
   apply_demo
+  apply_registry_route
   rollout_ok "${DEMO_NS}" "${DEMO_MCP_DEPLOY}"
   ensure_client
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp Accepted=True" route_condition_true mcp Accepted
   poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp ResolvedRefs=True" route_condition_true mcp ResolvedRefs
   pass "HTTPRoute demo/mcp: Accepted=True and ResolvedRefs=True"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute registry-v0 Accepted=True" route_condition_true registry-v0 Accepted "${REG_ROUTE_NS}"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute registry-v0 ResolvedRefs=True" route_condition_true registry-v0 ResolvedRefs "${REG_ROUTE_NS}"
+  pass "HTTPRoute ${REG_ROUTE_NS}/registry-v0: Accepted=True and ResolvedRefs=True"
 }
 
-# step_registry_health: the registry health endpoint answers 200.
-step_registry_health() {
-  log "Step 2: registry health"
-  http_get "${REG_BASE}/v0/health"
-  expect_eq "GET /v0/health status" 200 "${RESP_STATUS}"
+# step_registry: the secured /v0 registry route through the gateway. The three policies are accepted and
+# attached; a request without a token gets 401, a valid token without the mcp-user role gets 403, and the
+# agent's token gets a 200 from the registry health endpoint through the gateway.
+step_registry() {
+  log "Step 3: registry API through the gateway (secured /v0 route, JWT, role and rate-limit policies)"
+  local policy
+  for policy in registry-v0-jwt registry-v0-authz registry-v0-ratelimit; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${REG_ROUTE_NS}/${policy} Accepted=True" policy_condition_true "${policy}" Accepted "${REG_ROUTE_NS}"
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${REG_ROUTE_NS}/${policy} Attached=True" policy_condition_true "${policy}" Attached "${REG_ROUTE_NS}"
+    pass "AgentgatewayPolicy ${REG_ROUTE_NS}/${policy}: Accepted=True and Attached=True"
+  done
+  http_get "${GW_REG_BASE}/health"
+  expect_eq "GET /v0/health through the gateway without a token returns 401" 401 "${RESP_STATUS}"
+  http_get "${GW_REG_BASE}/health" -H "Authorization: Bearer ${GUEST_TOKEN}"
+  expect_eq "GET /v0/health through the gateway with lab-guest (no role) returns 403" 403 "${RESP_STATUS}"
+  http_get "${GW_REG_BASE}/health" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "GET /v0/health through the gateway with lab-agent returns 200" 200 "${RESP_STATUS}"
 }
 
-# step_register: apply the MCP catalog entry twice; both must succeed.
+# step_register: apply the MCP catalog entry through the secured gateway route; both applies must succeed.
+# The registry entry URL itself is unchanged (the gateway /mcp route); only the apply call is authenticated.
 step_register() {
-  log "Step 3: register catalog entry (POST /v0/apply)"
-  local file="${REPO_ROOT}/manifests/demo/registry-entry.yaml"
-  http_post_yaml "${REG_BASE}/v0/apply" "${file}"
-  if [[ "${RESP_STATUS}" == "401" || "${RESP_STATUS}" == "403" ]]; then
-    fail "POST /v0/apply returned ${RESP_STATUS}: auth is required; see https://aregistry.ai/docs/reference/helm.md"
-  fi
+  log "Step 4: register catalog entry (POST /v0/apply through the gateway)"
+  local file="${REPO_ROOT}/manifests/demo/registry-entry.yaml" auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_post_yaml "${GW_REG_BASE}/apply" "${file}" ${auth[@]+"${auth[@]}"}
   expect_eq "first POST /v0/apply status" 200 "${RESP_STATUS}"
   expect_apply_ok "first apply result" "${RESP_BODY}"
-  http_post_yaml "${REG_BASE}/v0/apply" "${file}"
+  http_post_yaml "${GW_REG_BASE}/apply" "${file}" ${auth[@]+"${auth[@]}"}
   expect_eq "second POST /v0/apply status (idempotent)" 200 "${RESP_STATUS}"
   expect_apply_ok "second apply result is unchanged" "${RESP_BODY}" unchanged
 }
 
-# step_discover: read the MCP server back from the registry and set MCP_URL from it.
+# step_discover: read the MCP server back from the registry through the gateway and set MCP_URL from it.
 step_discover() {
-  log "Step 4: discover the MCP server from the registry"
-  http_get "${REG_BASE}/v0/mcpservers/gateway-fetch-mcp"
+  log "Step 5: discover the MCP server from the registry"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_get "${GW_REG_BASE}/mcpservers/gateway-fetch-mcp" ${auth[@]+"${auth[@]}"}
   expect_eq "GET /v0/mcpservers/gateway-fetch-mcp status" 200 "${RESP_STATUS}"
   expect_eq "registry remote.type" "streamable-http" "$(jq -r '.spec.remote.type' <<<"${RESP_BODY}")"
   MCP_URL="$(jq -r '.spec.remote.url' <<<"${RESP_BODY}")"
@@ -210,14 +238,15 @@ mcp_session_checks() {
 
 # step_invoke: MCP handshake, tool discovery and a tool call on the open /mcp route.
 step_invoke() {
-  log "Step 5: invoke the MCP server through the gateway"
+  log "Step 6: invoke the MCP server through the gateway"
   mcp_session_checks "" "${MCP_URL}"
 }
 
-# step_negative: unknown registry entry and unknown gateway path both return 404.
+# step_negative: unknown registry entry (through the gateway) and unknown gateway path both return 404.
 step_negative() {
-  log "Step 6: negative checks"
-  http_get "${REG_BASE}/v0/mcpservers/does-not-exist"
+  log "Step 7: negative checks"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}")
+  http_get "${GW_REG_BASE}/mcpservers/does-not-exist" ${auth[@]+"${auth[@]}"}
   expect_eq "unknown registry entry returns 404" 404 "${RESP_STATUS}"
   http_get "${GW_BASE}/not-mcp"
   expect_eq "unknown gateway path returns 404" 404 "${RESP_STATUS}"
@@ -261,7 +290,7 @@ check_token_claims() {
 # step_oidc: Keycloak's OIDC discovery document names the configured issuer, and both clients get tokens with the
 # expected claims: lab-agent has the mcp-user role, lab-guest does not.
 step_oidc() {
-  log "Step 7: Keycloak OIDC (discovery and client_credentials tokens)"
+  log "Step 2: Keycloak OIDC (discovery and client_credentials tokens)"
   http_get "${KEYCLOAK_ISSUER}/.well-known/openid-configuration"
   expect_eq "OIDC discovery returns 200" 200 "${RESP_STATUS}"
   expect_eq "OIDC discovery issuer equals the configured issuer" "${KEYCLOAK_ISSUER}" \
@@ -343,6 +372,159 @@ step_open_route_after_policies() {
   expect_eq "POST /mcp without a token returns 200" 200 "${RESP_STATUS}"
 }
 
+# step_fleet_apply: make sure the fleet MCP servers exist on this cluster (counts come from
+# ConfigMap fleet-counts; random on the first run), and that every fleet HTTPRoute is accepted.
+step_fleet_apply() {
+  log "Step 11: demo fleet MCP servers (random 2-5 instances, counts persisted in the ConfigMap)"
+  apply_fleet_mcps
+  local i
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-fleet-${i} Accepted=True" route_condition_true "mcp-fleet-${i}" Accepted
+    poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute mcp-fleet-${i} ResolvedRefs=True" route_condition_true "mcp-fleet-${i}" ResolvedRefs
+    pass "HTTPRoute demo/mcp-fleet-${i}: Accepted=True and ResolvedRefs=True"
+  done
+}
+
+# step_fleet_register: register the fleet MCP entries, skills and prompts in the catalog through the
+# secured /v0 route (a fresh token), then read each entry back through the same route.
+step_fleet_register() {
+  log "Step 12: register ${FLEET_MCP} fleet MCP entries, ${FLEET_SKILLS} skills and ${FLEET_PROMPTS} prompts through the secured /v0 route"
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  local auth=(-H "Authorization: Bearer ${OIDC_TOKEN}")
+  local tmp i
+  tmp="$(mktemp -d)"
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    fleet_mcp_entry_yaml "${i}" > "${tmp}/mcp-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/mcp-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet MCP gateway-fetch-mcp-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet MCP gateway-fetch-mcp-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/mcpservers/gateway-fetch-mcp-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet MCP gateway-fetch-mcp-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  for ((i = 1; i <= FLEET_SKILLS; i++)); do
+    fleet_skill_yaml "${i}" > "${tmp}/skill-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/skill-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet skill fleet-skill-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet skill fleet-skill-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/skills/fleet-skill-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet skill fleet-skill-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  for ((i = 1; i <= FLEET_PROMPTS; i++)); do
+    fleet_prompt_yaml "${i}" > "${tmp}/prompt-${i}.yaml"
+    http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/prompt-${i}.yaml" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet prompt fleet-prompt-${i} apply status" 200 "${RESP_STATUS}"
+    expect_apply_ok "fleet prompt fleet-prompt-${i} apply result" "${RESP_BODY}"
+    http_get "${GW_REG_BASE}/prompts/fleet-prompt-${i}" ${auth[@]+"${auth[@]}"}
+    expect_eq "fleet prompt fleet-prompt-${i} is registered" 200 "${RESP_STATUS}"
+  done
+  rm -rf "${tmp}"
+}
+
+# step_fleet_invoke: a full MCP session on every fleet route (initialize, tools/list, tools/call).
+step_fleet_invoke() {
+  log "Step 13: MCP session on each of the ${FLEET_MCP} fleet routes"
+  local i
+  for ((i = 1; i <= FLEET_MCP; i++)); do
+    mcp_session_checks "mcp-fleet-${i}: " "${GW_BASE}/mcp-fleet-${i}"
+  done
+}
+
+# step_external_agent: the external A2A agent (namespace external, not managed by kagent or the
+# registry) behind the governed gateway route. The three policies are accepted and attached; the agent
+# card is served with its url rewritten to the gateway; a fresh token runs an A2A tasks/send round trip
+# that echoes a unique marker back through the gateway.
+step_external_agent() {
+  log "Step 14: external A2A agent through the gateway (JWT, role and rate-limit policies)"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute a2a-external Accepted=True" route_condition_true a2a-external Accepted "${A2A_NS}"
+  poll "${ROUTE_POLL_TIMEOUT}" "HTTPRoute a2a-external ResolvedRefs=True" route_condition_true a2a-external ResolvedRefs "${A2A_NS}"
+  pass "HTTPRoute ${A2A_NS}/a2a-external: Accepted=True and ResolvedRefs=True"
+  local policy
+  for policy in a2a-external-jwt a2a-external-authz a2a-external-ratelimit; do
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${A2A_NS}/${policy} Accepted=True" policy_condition_true "${policy}" Accepted "${A2A_NS}"
+    poll "${ROUTE_POLL_TIMEOUT}" "policy ${A2A_NS}/${policy} Attached=True" policy_condition_true "${policy}" Attached "${A2A_NS}"
+    pass "AgentgatewayPolicy ${A2A_NS}/${policy}: Accepted=True and Attached=True"
+  done
+  # Fresh tokens: the ones from step 2 may be near expiry on a slow run.
+  fetch_token "${LAB_AGENT_CLIENT}" lab-agent-secret
+  AGENT_TOKEN="${OIDC_TOKEN}"
+  fetch_token "${LAB_GUEST_CLIENT}" lab-guest-secret
+  GUEST_TOKEN="${OIDC_TOKEN}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json"
+  expect_eq "external agent card without a token returns 401" 401 "${RESP_STATUS}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json" -H "Authorization: Bearer ${GUEST_TOKEN}"
+  expect_eq "external agent card with lab-guest (no role) returns 403" 403 "${RESP_STATUS}"
+  http_get "${GW_BASE}${A2A_PATH}/.well-known/agent.json" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent card with lab-agent returns 200" 200 "${RESP_STATUS}"
+  expect_eq "agent card url is rewritten to the gateway route" "true" \
+    "$(jq -r --arg p "${GW_BASE}${A2A_PATH}" '(.url // "") | startswith($p)' <<<"${RESP_BODY}")"
+  local marker="agw-registry-e2e-marker"
+  local body='{"jsonrpc":"2.0","id":"1","method":"tasks/send","params":{"id":"1","message":{"role":"user","parts":[{"type":"text","text":"'"${marker}"'"}]}}}'
+  split_response "$(printf '%s' "${body}" | in_cluster -X POST \
+    -H "Authorization: Bearer ${AGENT_TOKEN}" -H 'Content-Type: application/json' \
+    --data-binary @- "${GW_BASE}${A2A_PATH}")"
+  expect_eq "A2A tasks/send status" 200 "${RESP_STATUS}"
+  if [[ "${RESP_BODY}" == *"${marker}"* ]]; then
+    pass "A2A tasks/send echoed the marker back through the gateway"
+  else
+    fail "A2A tasks/send did not echo the marker: ${RESP_BODY:0:200}"
+  fi
+  # Catalog registration: agentregistry 0.4.0 accepts a source-less Agent apply (metadata record).
+  # The registry neither deploys nor owns the external agent; the record exists for discovery.
+  local tmp
+  tmp="$(mktemp -d)"
+  cat > "${tmp}/agent.yaml" <<'EOF'
+apiVersion: ar.dev/v1alpha1
+kind: Agent
+metadata:
+  name: external-echo-agent
+spec:
+  description: External echo A2A agent, fronted by agentgateway
+EOF
+  http_post_yaml "${GW_REG_BASE}/apply" "${tmp}/agent.yaml" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent catalog apply status" 200 "${RESP_STATUS}"
+  expect_apply_ok "external agent catalog apply result" "${RESP_BODY}"
+  http_get "${GW_BASE}/v0/agents/external-echo-agent" -H "Authorization: Bearer ${AGENT_TOKEN}"
+  expect_eq "external agent is registered in the catalog" 200 "${RESP_STATUS}"
+  rm -rf "${tmp}"
+}
+
+# step_catalog: every fleet artifact kind is listed by the registry through the secured /v0 route
+# (MCP servers, skills, prompts and the external agent record), and unknown entries of the other
+# kinds return 404 (the unknown-MCPServer 404 is covered in step 7).
+step_catalog() {
+  log "Step 15: catalog completeness through the secured /v0 route"
+  local auth=(-H "Authorization: Bearer ${AGENT_TOKEN}") kind_path want i
+  for kind_path in mcpservers skills prompts agents; do
+    http_get "${GW_REG_BASE}/${kind_path}?namespace=default" ${auth[@]+"${auth[@]}"}
+    expect_eq "GET /v0/${kind_path} list status" 200 "${RESP_STATUS}"
+  done
+  local want_mcp=("gateway-fetch-mcp") want_skill=() want_prompt=() want_agent=("external-echo-agent")
+  for ((i = 1; i <= FLEET_MCP; i++)); do want_mcp+=("gateway-fetch-mcp-${i}"); done
+  for ((i = 1; i <= FLEET_SKILLS; i++)); do want_skill+=("fleet-skill-${i}"); done
+  for ((i = 1; i <= FLEET_PROMPTS; i++)); do want_prompt+=("fleet-prompt-${i}"); done
+  local want_mcp_json want_skill_json want_prompt_json want_agent_json
+  want_mcp_json="[$(printf '"%s",' "${want_mcp[@]}" | sed 's/,$//')]"
+  want_skill_json="[$(printf '"%s",' "${want_skill[@]}" | sed 's/,$//')]"
+  want_prompt_json="[$(printf '"%s",' "${want_prompt[@]}" | sed 's/,$//')]"
+  want_agent_json="[$(printf '"%s",' "${want_agent[@]}" | sed 's/,$//')]"
+  http_get "${GW_REG_BASE}/mcpservers?namespace=default" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the gateway and fleet MCP servers" "true" \
+    "$(jq -r --argjson want "${want_mcp_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/skills" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the fleet skills" "true" \
+    "$(jq -r --argjson want "${want_skill_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/prompts" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the fleet prompts" "true" \
+    "$(jq -r --argjson want "${want_prompt_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  http_get "${GW_REG_BASE}/agents" ${auth[@]+"${auth[@]}"}
+  expect_eq "catalog lists the external agent record" "true" \
+    "$(jq -r --argjson want "${want_agent_json}" '[.items[]?.metadata.name] as $l | ($want - $l) == []' <<<"${RESP_BODY}")"
+  for kind_path in skills prompts agents; do
+    http_get "${GW_REG_BASE}/${kind_path}/does-not-exist" ${auth[@]+"${auth[@]}"}
+    expect_eq "unknown /v0/${kind_path} entry returns 404" 404 "${RESP_STATUS}"
+  done
+}
+
 # resolve_profile [core|kagent]: explicit argument wins; otherwise kagent when its namespace exists.
 resolve_profile() {
   if [[ -n "${1:-}" ]]; then
@@ -359,16 +541,23 @@ main() {
   profile="$(resolve_profile "${1:-}")"
   log "E2E profile: ${profile}"
   step_preflight
-  step_registry_health
+  step_oidc
+  step_registry
   step_register
   step_discover
   step_invoke
   step_negative
-  step_oidc
   step_secure
   step_secure_ratelimit
   step_open_route_after_policies
+  step_fleet_apply
+  step_fleet_register
+  step_fleet_invoke
+  step_external_agent
+  step_catalog
   if [[ "${profile}" == "kagent" ]]; then
+    # shellcheck source=../scripts/fleet.sh
+    source "${REPO_ROOT}/scripts/fleet.sh"
     # shellcheck source=../profiles/kagent/e2e.sh
     source "${REPO_ROOT}/profiles/kagent/e2e.sh"
     kagent_steps
@@ -377,3 +566,4 @@ main() {
 }
 
 main "$@"
+

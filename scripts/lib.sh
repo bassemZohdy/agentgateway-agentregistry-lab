@@ -65,6 +65,15 @@ LAB_AGENT_CLIENT="lab-agent"                     # client_credentials client wit
 LAB_GUEST_CLIENT="lab-guest"                     # client_credentials client WITHOUT the mcp-user role
 KEYCLOAK_ROLLOUT_TIMEOUT="600s"
 
+# --- External A2A agent (the "external agent" archetype) --------------------
+# The docs demo echo agent (an A2A server outside the lab's control plane). Upstream moving tag :latest
+# resolved to this multi-arch index digest (docker buildx imagetools inspect).
+A2A_TEST_IMAGE="gcr.io/solo-public/docs/test-a2a-agent:latest@sha256:8417d98c7fe49ca8385c8e2b0f274e0c87f0b71e72ceabd5277d7ea42109700a"
+A2A_NS="external"
+A2A_DEPLOY="external-echo-agent"
+A2A_ROUTE="a2a-external"
+A2A_PATH="/a2a-external"
+
 # --- kagent profile (Ollama + kagent; no API keys) ---------------------------
 # Ollama image pinned by tag and digest (docker buildx imagetools inspect ollama/ollama:0.40.19).
 OLLAMA_IMAGE="ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4"
@@ -101,6 +110,37 @@ E2E_LLM_BURST_REQUESTS=30                     # parallel /v1 requests in the LLM
 LLM_GUARD_TRIGGER="LAB-FORBIDDEN-PHRASE"
 LLM_GUARD_MESSAGE="Request blocked by the lab prompt guard."
 
+# --- Hosted models via OpenRouter (optional; needs OPENROUTER_API_KEY in the environment) -----
+# Free-tier OpenRouter models. The API key lives ONLY in a Kubernetes Secret created from the
+# OPENROUTER_API_KEY environment variable at run time (never printed, never committed). kagent's
+# ModelConfig carries the key via apiKeySecret and calls OpenRouter directly (agentgateway 1.8.1
+# backends cannot inject a provider key themselves; newer versions add backend-level auth).
+OPENROUTER_KEY_SECRET="openrouter-key"   # namespace kagent, key api-key
+OPENROUTER_BASE_URL="https://openrouter.ai/api/v1"
+HOSTED_MODEL="meta-llama/llama-3.3-70b-instruct:free"      # serves the hosted kagent agent
+HOSTED_MODEL_EXTRA="deepseek/deepseek-chat-v3-0324:free"   # second free model, E2E chat checks only
+HOSTED_MODEL_CONFIG="lab-hosted-model"
+HOSTED_AGENT="hosted-agent"
+HOSTED_ROLLOUT_TIMEOUT="600s"
+
+# ensure_openrouter_secret: create/update the OpenRouter key Secret from the environment. Returns 1
+# (without side effects) when OPENROUTER_API_KEY is unset, so callers can skip the hosted tier.
+ensure_openrouter_secret() {
+  if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    return 1
+  fi
+  kc -n "${KAGENT_NS}" create secret generic "${OPENROUTER_KEY_SECRET}" \
+    --from-literal="api-key=${OPENROUTER_API_KEY}" --dry-run=client -o yaml 2>/dev/null \
+    | kc apply --server-side --force-conflicts -f - >/dev/null \
+    || die "creating Secret ${OPENROUTER_KEY_SECRET} failed"
+  log "Secret ${KAGENT_NS}/${OPENROUTER_KEY_SECRET} created/updated from OPENROUTER_API_KEY (value not printed)"
+}
+
+# openrouter_key: read the key from the Secret for in-cluster requests (never printed).
+openrouter_key() {
+  kc -n "${KAGENT_NS}" get secret "${OPENROUTER_KEY_SECRET}" -o jsonpath='{.data.api-key}' | base64 -d
+}
+
 # --- Helpers ----------------------------------------------------------------
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -115,8 +155,11 @@ hc() { helm --kube-context "${KUBE_CONTEXT}" "$@"; }
 render() {
   sed -e "s|@DEMO_MCP_IMAGE@|${DEMO_MCP_IMAGE}|g" \
       -e "s|@CURL_IMAGE@|${CURL_IMAGE}|g" \
+      -e "s|@A2A_TEST_IMAGE@|${A2A_TEST_IMAGE}|g" \
       -e "s|@OLLAMA_IMAGE@|${OLLAMA_IMAGE}|g" \
       -e "s|@LLM_MODEL@|${LLM_MODEL}|g" \
+      -e "s|@HOSTED_MODEL@|${HOSTED_MODEL}|g" \
+      -e "s|@OPENROUTER_BASE_URL@|${OPENROUTER_BASE_URL}|g" \
       -e "s|@LLM_GUARD_TRIGGER@|${LLM_GUARD_TRIGGER}|g" \
       -e "s|@LLM_GUARD_MESSAGE@|${LLM_GUARD_MESSAGE}|g" \
       -e "s|@KEYCLOAK_IMAGE@|${KEYCLOAK_IMAGE}|g" \
@@ -225,6 +268,80 @@ apply_demo() {
 # Called by up.sh (kagent profile) and by profiles/kagent/e2e.sh. Needs the /v1 route to exist first.
 apply_llm_policies() {
   apply_manifest profiles/kagent/manifests/llm-policies.yaml
+}
+
+# apply_registry_route: idempotently apply the secured /v0 registry route through the gateway (HTTPRoute
+# registry-v0 in the agentregistry namespace, with JWT, role and rate-limit policies). Called by up.sh and
+# e2e.sh, so e2e.sh also works on a cluster brought up by an earlier version of up.sh.
+apply_registry_route() {
+  apply_manifest manifests/registry/registry-route.yaml
+}
+
+# apply_external_agent: idempotently apply the external A2A agent (namespace external), its governed
+# gateway route and its JWT, role and rate-limit policies. Called by up.sh and e2e.sh.
+apply_external_agent() {
+  apply_manifest manifests/external/external-agent.yaml
+}
+
+# --- Registry-owned deploy-to-runtime ---------------------------------------
+# The lab's TWO built images: a minimal A2A v0.3 echo agent (agents/registry-owned/) that conforms to
+# what the agentregistry deploy flow generates — Agent Card at /.well-known/agent-card.json on port
+# 8080 (the readiness probe the registry injects) and JSON-RPC message/send — and a minimal
+# Streamable HTTP MCP server (agents/registry-owned-mcp/, official MCP Python SDK, pinned mcp<2)
+# exposing one `echo` tool on port 8000 at /mcp (the transport/path the registry maps onto the kagent
+# MCPServer CR's httpTransport). Both are built and pushed to a local OCI registry so the registry's
+# generated pods can pull them; the catalog artifacts and the Deployment artifacts are applied through
+# the secured /v0 route by the E2E (they need a token).
+OWNED_AGENT_DIR="agents/registry-owned"
+OWNED_AGENT_IMAGE="localhost:5001/agw-lab/registry-owned-agent:v0.2.0"
+OWNED_MCP_DIR="agents/registry-owned-mcp"
+OWNED_MCP_IMAGE="localhost:5001/agw-lab/registry-owned-mcp:v0.2.1"
+LOCAL_REGISTRY_CONTAINER="kind-registry"
+LOCAL_REGISTRY_PORT="5001"
+
+# ensure_local_registry: run a local OCI registry (registry:2) on the kind docker network, publish it
+# on the host at 127.0.0.1:${LOCAL_REGISTRY_PORT}, and make the node's containerd resolve image
+# references like localhost:${LOCAL_REGISTRY_PORT}/<repo> to it (idempotent config append, from
+# scripts/kind-registry-patch.toml, followed by a containerd restart). Docker is required.
+ensure_local_registry() {
+  local node
+  node="$(kubectl --context "${KUBE_CONTEXT}" get nodes -o jsonpath='{.items[0].metadata.name}')"
+  if ! docker inspect "${LOCAL_REGISTRY_CONTAINER}" >/dev/null 2>&1; then
+    log "Starting the local registry container ${LOCAL_REGISTRY_CONTAINER} (host port ${LOCAL_REGISTRY_PORT})"
+    docker run -d --restart=always --name "${LOCAL_REGISTRY_CONTAINER}" \
+      -p "127.0.0.1:${LOCAL_REGISTRY_PORT}:5000" registry:2 >/dev/null \
+      || die "starting the local registry container failed"
+  fi
+  docker network connect kind "${LOCAL_REGISTRY_CONTAINER}" >/dev/null 2>&1 || true
+  if ! docker exec "${node}" grep -q "${LOCAL_REGISTRY_PORT}" /etc/containerd/config.toml 2>/dev/null; then
+    log "Patching the node's containerd with the local-registry mirror and restarting containerd"
+    docker cp "$(native_path "${REPO_ROOT}/scripts/kind-registry-patch.toml")" "${node}:/root/kind-registry-patch.toml" \
+      || die "copying the containerd registry patch to the node failed"
+    docker exec "${node}" sh -c \
+      "cat /root/kind-registry-patch.toml >> /etc/containerd/config.toml && systemctl restart containerd" \
+      || die "patching the node's containerd failed"
+    poll 120 "node Ready after the containerd restart" \
+      bash -c "kubectl --context ${KUBE_CONTEXT} wait --for=condition=Ready node ${node} --timeout=5s"
+  fi
+}
+
+# build_push_owned_agent: build the lab's demo agent image and push it to the local registry.
+# Cached layers make re-runs fast.
+build_push_owned_agent() {
+  log "Building and pushing ${OWNED_AGENT_IMAGE} (the lab's one built image)"
+  docker build -t "${OWNED_AGENT_IMAGE}" "$(native_path "${REPO_ROOT}/${OWNED_AGENT_DIR}")" >/dev/null \
+    || die "building ${OWNED_AGENT_DIR} failed"
+  docker push "${OWNED_AGENT_IMAGE}" >/dev/null \
+    || die "pushing ${OWNED_AGENT_IMAGE} to the local registry failed"
+}
+
+# build_push_owned_mcp: build the lab's demo MCP server image and push it to the local registry.
+build_push_owned_mcp() {
+  log "Building and pushing ${OWNED_MCP_IMAGE} (the lab's second built image)"
+  docker build -t "${OWNED_MCP_IMAGE}" "$(native_path "${REPO_ROOT}/${OWNED_MCP_DIR}")" >/dev/null \
+    || die "building ${OWNED_MCP_DIR} failed"
+  docker push "${OWNED_MCP_IMAGE}" >/dev/null \
+    || die "pushing ${OWNED_MCP_IMAGE} to the local registry failed"
 }
 
 cluster_exists() { kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; }

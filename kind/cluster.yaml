@@ -3,5 +3,12 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: agw-registry
+containerdConfigPatches:
+# Local registry mirror: image references like localhost:5001/<repo> resolve to the kind-registry
+# container (started by scripts/lib.sh ensure_local_registry). Needed for the registry-owned
+# deploy-to-runtime scenario (the registry's generated pods pull from the local registry).
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry.mirrors."localhost:5001"]
+    endpoint = ["http://kind-registry:5000"]
 nodes:
   - role: control-plane

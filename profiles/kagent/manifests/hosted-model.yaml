@@ -1,0 +1,42 @@
+# Hosted-model tier (optional): kagent ModelConfig on an OpenRouter free-tier model, and a demo agent
+# riding it. The API key comes from Secret openrouter-key (created from the OPENROUTER_API_KEY
+# environment variable by scripts/lib.sh ensure_openrouter_secret — never committed, never printed).
+# kagent calls OpenRouter directly (spec.openAI.baseUrl; agentgateway 1.8.1 backends cannot inject a
+# provider key; newer versions add backend-level auth). The agent reuses the gateway-fetch
+# RemoteMCPServer, so its tool traffic still crosses agentgateway.
+# Docs: https://kagent.dev/docs/kagent/0.x/supported-providers/ (OpenAI-compatible baseUrl)
+# @HOSTED_MODEL@ and @OPENROUTER_BASE_URL@ are rendered from scripts/lib.sh.
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: lab-hosted-model
+  namespace: kagent
+spec:
+  provider: OpenAI
+  model: @HOSTED_MODEL@
+  openAI:
+    baseUrl: @OPENROUTER_BASE_URL@
+  apiKeySecret: openrouter-key
+  apiKeySecretKey: api-key
+---
+apiVersion: kagent.dev/v1alpha2
+kind: Agent
+metadata:
+  name: hosted-agent
+  namespace: kagent
+spec:
+  description: Hosted-model agent (OpenRouter free tier); fetches web pages through the gateway MCP server
+  type: Declarative
+  declarative:
+    modelConfig: lab-hosted-model
+    systemMessage: |-
+      You are a concise assistant. Answer in one or two short sentences.
+      When the user asks for a web page, use the fetch tool.
+    tools:
+      - type: McpServer
+        mcpServer:
+          apiGroup: kagent.dev
+          kind: RemoteMCPServer
+          name: gateway-fetch
+          toolNames:
+            - fetch

@@ -5,6 +5,9 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# Demo fleet: MCP servers (core) and agents (kagent profile); sourced for apply_fleet_*.
+# shellcheck source=fleet.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fleet.sh"
 
 # check_memory: warn when Docker has less memory than the kagent profile needs.
 check_memory() {
@@ -62,6 +65,10 @@ install_agentregistry() {
     || die "agentregistry install failed"
   rollout_ok "${AR_NS}" "${AR_DEPLOY}"
   rollout_ok "${AR_NS}" "${AR_PG_DEPLOY}"
+  log "Applying the secured /v0 registry route through the gateway"
+  apply_registry_route
+  log "Applying the external A2A agent (namespace external, governed gateway route)"
+  apply_external_agent
 }
 
 # install_keycloak: deploy Keycloak in dev mode (realm imported at start), the OIDC issuer for /mcp-secure.
@@ -77,15 +84,19 @@ install_demo() {
   apply_demo
 }
 
-# install_llm: deploy Ollama with the model, then route /v1 and /api through agentgateway-proxy.
+# install_llm: create the model-fleet ConfigMap first (the Ollama pod reads it at start), deploy
+# Ollama with the fleet, then route /v1 and /api through agentgateway-proxy, and add one route per
+# fleet model under /models/.
 install_llm() {
-  log "Deploying Ollama with model ${LLM_MODEL} (first start pulls the model; this can take minutes)"
+  apply_model_fleet_config
+  log "Deploying Ollama with the model fleet (first start pulls every model; this can take minutes)"
   apply_manifest profiles/kagent/manifests/ollama.yaml
   rollout_ok "${LLM_NS}" "${OLLAMA_DEPLOY}" "${LLM_ROLLOUT_TIMEOUT}"
   log "Routing LLM traffic through agentgateway"
   apply_manifest profiles/kagent/manifests/llm-route.yaml
   log "Applying LLM policies on /v1 (prompt guard and request limit; /api is not limited)"
   apply_llm_policies
+  apply_model_fleet_routes
 }
 
 # install_kagent: install kagent 0.10.x with Ollama as the default provider through the gateway.
@@ -103,6 +114,30 @@ install_kagent() {
   log "Applying kagent resources (ModelConfig, RemoteMCPServer, Agent)"
   apply_manifest profiles/kagent/manifests/kagent-resources.yaml
   rollout_ok "${KAGENT_NS}" "${KAGENT_AGENT}" "${KAGENT_ROLLOUT_TIMEOUT}"
+}
+
+# install_deploy_runtime: host-side preparation for the registry-owned deploy-to-runtime scenario —
+# the local OCI registry (with the node's containerd mirror) and the lab's one built image. The
+# catalog Agent and Deployment artifacts are applied through the secured /v0 route by the E2E.
+install_deploy_runtime() {
+  log "Preparing the local registry and the registry-owned agent and MCP server images"
+  ensure_local_registry
+  build_push_owned_agent
+  build_push_owned_mcp
+}
+
+# install_hosted_models: the optional hosted tier (OpenRouter free models). Skipped with a log when
+# OPENROUTER_API_KEY is not set in the environment. Applies the hosted ModelConfig and demo agent
+# (the API key flows from the environment into a Kubernetes Secret; nothing is printed or committed).
+install_hosted_models() {
+  if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    log "OPENROUTER_API_KEY is not set; hosted models skipped (the lab works without any API key)"
+    return 0
+  fi
+  log "Applying the hosted model tier (OpenRouter free models; key from the environment into a Secret)"
+  ensure_openrouter_secret
+  apply_manifest profiles/kagent/manifests/hosted-model.yaml
+  rollout_ok "${KAGENT_NS}" "${HOSTED_AGENT}" "${HOSTED_ROLLOUT_TIMEOUT}"
 }
 
 # summary: print the endpoints a user needs next.
@@ -123,9 +158,15 @@ main() {
   install_agentregistry
   install_keycloak
   install_demo
+  log "Applying the demo fleet MCP servers (random counts, persisted once in a ConfigMap)"
+  apply_fleet_mcps
   if [[ "${PROFILE}" == "kagent" ]]; then
     install_llm
     install_kagent
+    install_deploy_runtime
+    install_hosted_models
+    log "Applying the demo fleet agents (the kagent side of the fleet)"
+    apply_fleet_agents
   fi
   summary
 }

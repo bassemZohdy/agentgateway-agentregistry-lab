@@ -1,0 +1,100 @@
+# Secured registry API route: /v0 on the agentgateway-proxy Gateway to the agentregistry Service,
+# behind Keycloak JWT authentication, a role check and a local rate limit (the same policy pattern as
+# manifests/demo/mcp-secure.yaml). The registry chart itself has no auth support (its OpenAPI defines no
+# security scheme), so the gateway is the front door; the in-cluster Service stays reachable without a
+# token for kagent and the demo MCP server (deliberate, see README "Not included").
+# @KEYCLOAK_ISSUER@, @KEYCLOAK_JWKS_URL@, @MCP_AUDIENCE@ and @MCP_ROLE@ are rendered from scripts/lib.sh.
+# Sources:
+#   https://agentgateway.dev/docs/kubernetes/latest/reference/api-kubespec/policies.md (jwtAuthentication, authorization)
+#   https://agentgateway.dev/docs/kubernetes/latest/reference/cel/yaml-and-examples.md (CEL in YAML, authorization)
+#   https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/rate-limit.md (local rate limit)
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: registry-backend
+  namespace: agentregistry
+spec:
+  static:
+    host: agentregistry.agentregistry.svc.cluster.local
+    port: 12121
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: registry-v0
+  namespace: agentregistry
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v0
+      backendRefs:
+        - name: registry-backend
+          group: agentgateway.dev
+          kind: AgentgatewayBackend
+---
+# Authentication: "Authorization: Bearer <JWT>". Strict: a missing, malformed or untrusted token gets 401.
+# The token must be signed by the lab realm (keys from its JWKS endpoint) and issued for the lab-mcp audience.
+# The registry route reuses the same client (lab-agent), audience and role as /mcp-secure (see README).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: registry-v0-jwt
+  namespace: agentregistry
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: registry-v0
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      providers:
+        - issuer: @KEYCLOAK_ISSUER@
+          audiences:
+            - @MCP_AUDIENCE@
+          jwks:
+            remote:
+              url: @KEYCLOAK_JWKS_URL@
+              cacheDuration: 5m
+---
+# Authorization: only a valid token whose realm roles include mcp-user may reach /v0 through the gateway.
+# A valid token without the role (the lab-guest client) gets 403.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: registry-v0-authz
+  namespace: agentregistry
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: registry-v0
+  traffic:
+    authorization:
+      action: Allow
+      policy:
+        matchExpressions:
+          - 'jwt.realm_access.roles.exists(r, r == "@MCP_ROLE@")'
+---
+# Local (per proxy) rate limit: 5 requests per second, bucket of 5 + 5 burst.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: registry-v0-ratelimit
+  namespace: agentregistry
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: registry-v0
+  traffic:
+    rateLimit:
+      local:
+        - requests: 5
+          unit: Seconds
+          burst: 5
