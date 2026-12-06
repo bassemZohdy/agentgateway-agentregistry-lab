@@ -35,6 +35,7 @@ Plan ~74% · 2026-12-04
 - Registry deploy-to-runtime: registry-owned agent deployed by agentregistry (L · built · 2026-12-04)
 - kagent with a hosted LLM (OpenRouter free tier, optional key) (S · built · 2026-12-04)
 - Registry-owned MCP deploy-to-runtime (M · built · 2026-12-05)
+- K8s config companion page for the admin UI (S · built · 2026-12-06)
 - CI on a Linux runner (M · planned · 2026-12-04)
 
 ## Architecture
